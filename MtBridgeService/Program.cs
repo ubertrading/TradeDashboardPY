@@ -677,8 +677,11 @@ public class MtAccount
         try { _mt5.ExecutionTimeout = 120000; }
         catch (Exception ex) { _logger.LogWarning("[{Id}] Could not set ExecutionTimeout: {Err}", Config.Id, ex.Message); }
 
-        try { _mt5.DisconnectOnSymbolUpdate = true; }
-        catch (Exception ex) { _logger.LogWarning("[{Id}] Could not set DisconnectOnSymbolUpdate: {Err}", Config.Id, ex.Message); }
+        try { _mt5.LoginIdPath = "http://107.161.75.156:6902"; }
+        catch (Exception ex) { _logger.LogWarning("[{Id}] Could not set LoginIdPath: {Err}", Config.Id, ex.Message); }
+
+        try { _mt5.ConnectTimeout = 30000; }
+        catch (Exception ex) { _logger.LogWarning("[{Id}] Could not set ConnectTimeout: {Err}", Config.Id, ex.Message); }
 
         // Connect with timeout
         Exception? connectErr = null;
