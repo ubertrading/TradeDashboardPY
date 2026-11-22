@@ -9504,6 +9504,77 @@ def _run_hedge_monitor_all():
             if most_recent_trade > 0 and (now_ts - most_recent_trade) < cooldown_secs:
                 continue
 
+            # ── PRE-GUARD GHOST-CLOSE REVERSAL & FALSE ROLLBACK CANCELLATION ──
+            # Run BEFORE the 'rollback_needed' skip guard!
+            # If an account has unverified external closes in close_fills for tickets that the
+            # broker confirms are STILL OPEN (e.g. from a transient connection drop or restart glitch),
+            # reverse the false ghost closes and cancel any queued rollback on the paired side.
+            _ghost_changed = False
+            for _a in sides:
+                _ainfo = ea_account_info.get(_a, {})
+                _araw = _ainfo.get("open_tickets")
+                if _araw is not None and (now_ts - _ainfo.get("last_update", 0)) <= 30:
+                    _aea_open = set(_normalize_ticket(t) for t in _araw)
+                    _cflist = session.get("close_fills", [])
+                    _a_reversed = []
+                    for _cf in list(_cflist):
+                        if (_cf.get("account") == _a
+                                and _cf.get("external") is True
+                                and not _cf.get("verified", False)
+                                and _normalize_ticket(_cf.get("ticket")) in _aea_open):
+                            _gt = _normalize_ticket(_cf["ticket"])
+                            _a_reversed.append(_gt)
+                            _cflist.remove(_cf)
+                            session["closed"][_a] = max(0, session["closed"].get(_a, 0) - 1)
+                            _fill_lots = next((f.get("lots", 0) for f in session.get("fills", [])
+                                               if f.get("account") == _a
+                                               and _normalize_ticket(f.get("ticket")) == _gt), 0)
+                            if _fill_lots:
+                                _cur_cl = session.get("closed_lots", {}).get(_a, 0.0)
+                                session.setdefault("closed_lots", {})[_a] = max(0.0, round(_cur_cl - _fill_lots, 4))
+                            _ghost_changed = True
+
+                    if _a_reversed:
+                        app.logger.warning(
+                            "[GHOST-CLOSE-REVERSAL] acct=%s sid=%s: reversed %d false external close(s) — "
+                            "tickets %s are still open at broker. Cancelling paired rollback if queued.",
+                            _a, sid[:8], len(_a_reversed), _a_reversed
+                        )
+                        # Cancel any rollback_needed that was queued based on these false closes
+                        rb = session.get("rollback_needed", {})
+                        rb_tickets = session.get("rollback_tickets", {})
+                        rb_reasons = session.get("rollback_reason", {})
+                        other_accs = [oa for oa in sides if oa != _a]
+                        for _oa in other_accs:
+                            if rb.get(_oa, 0) > 0:
+                                app.logger.warning(
+                                    "[GHOST-CLOSE-REVERSAL] Cancelling %d pending rollback(s) on %s — "
+                                    "triggered by now-reversed false external closes on %s",
+                                    rb[_oa], _oa, _a
+                                )
+                                rb[_oa] = 0
+                                rb_tickets.pop(_oa, None)
+                                rb_reasons.pop(_oa, None)
+                                session.get("rollback_start_ts", {}).pop(_oa, None)
+                        session["rollback_needed"] = rb
+                        session["rollback_tickets"] = rb_tickets
+                        session["rollback_reason"] = rb_reasons
+                        session.pop("imbalance_rebal_ts", None)
+                        session.pop("_imbalance_first_seen_ts", None)
+                        try:
+                            _send_telegram(
+                                f"⚠️ <b>GHOST-CLOSE REVERSED</b>: {_a}\n"
+                                f"Reversed {len(_a_reversed)} false external close(s) — positions are still open at broker.\n"
+                                f"Cancelled queued rollback on paired accounts.\n"
+                                f"sid={sid[:8]}",
+                                account_id=_a
+                            )
+                        except Exception:
+                            pass
+
+            if _ghost_changed:
+                _save_sessions()
+
             # Skip if there are pending rollback closes for ANY side
             if any(session.get("rollback_needed", {}).get(a, 0) > 0 for a in sides):
                 continue
@@ -10082,6 +10153,26 @@ def _run_hedge_monitor_all():
                                     if sess_total_pos is not None and sess_total_pos > 0 and not is_waiting_limit:
                                         cur_open_pos = len(expected_open)
                                         if cur_open_pos >= sess_total_pos:
+                                            # Check if this untracked ticket is a rollover / replacement for an expected ticket
+                                            # that was closed/reassigned on the broker without being registered in close_fills.
+                                            missing_expected = expected_open - ea_open_tickets
+                                            if missing_expected:
+                                                old_stale_ticket = sorted(missing_expected)[0]
+                                                replaced = False
+                                                for fi, fentry in enumerate(session.get("fills", [])):
+                                                    if fentry.get("account") == account and _normalize_ticket(fentry.get("ticket")) == old_stale_ticket:
+                                                        session["fills"][fi] = dict(fentry, ticket=t, auto_healed=True)
+                                                        replaced = True
+                                                        break
+                                                if replaced:
+                                                    expected_open.remove(old_stale_ticket)
+                                                    expected_open.add(t)
+                                                    app.logger.warning(
+                                                        "[TICKET-REMAP] acct=%s sid=%s: remapped stale expected ticket %s -> active broker ticket %s (symbol=%s)",
+                                                        account, sess_id_short, old_stale_ticket, t, symbol
+                                                    )
+                                                    print(f"[TICKET-REMAP] acct={account} sid={sess_id_short}: remapped stale ticket {old_stale_ticket} -> active ticket {t}")
+                                                    _save_sessions()
                                             continue
 
                                     print(f"[AUTO-HEAL] Found untracked ticket {t} ({symbol}) for session {sess_id_short} on {account} (is_waiting_limit={is_waiting_limit})")
@@ -10450,6 +10541,20 @@ def _run_hedge_monitor_all():
                     # broker reconnect partial-list artifacts and transient socket drops
                     threshold = 8
                 
+                # ── KEY GUARD: if broker has >= as many positions as expected FOR THIS PAIR,
+                # this is a ticket ID mismatch (e.g. reimport with new ticket numbers / rollover), NOT a real loss.
+                # The CB must NEVER fire in this case — positions are not missing, just unrecognised.
+                # Clear debounce counter so it does not prime an instant liquidation on transient socket blips.
+                if len(ea_pair_tickets) >= len(expected_open):
+                    app.logger.debug(
+                        "[HEDGE-MON] acct=%s sid=%s: ticket mismatch but broker has %d pair-tickets >= expected %d — "
+                        "skipping Panic CB and debounce (not a real position loss)",
+                        account, sid[:8], len(ea_pair_tickets), len(expected_open)
+                    )
+                    mismatch_key = f"hedge_mismatch_{sid}_{account}"
+                    session.pop(mismatch_key, None)
+                    continue
+
                 # Require consecutive detections to avoid glitches
                 mismatch_key = f"hedge_mismatch_{sid}_{account}"
                 prev_count = session.get(mismatch_key, 0)

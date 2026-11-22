@@ -1186,7 +1186,7 @@ public class MtAccount
 
             // Partial-read drop guard (C# level)
             // Detect when mtapi returns a transient partial slice (e.g. 7 positions out of 209)
-            // during async packet unpacking or OnOrderUpdate callbacks.
+            // during async packet unpacking, terminal reconnects, or OnOrderUpdate callbacks.
             int prevCount = _positions.Count;
             if (prevCount > 4)
             {
@@ -1195,15 +1195,18 @@ public class MtAccount
                 if (dropRatio > 0.15)
                 {
                     _partialReadCount++;
-                    if (_partialReadCount < 3)
+                    // On total drop to 0, require 20 reads (~10s at 500ms heartbeat) to allow async MT5 order list sync.
+                    // For partial drops, require 10 reads (~5s).
+                    int requiredReads = newPositions.Count == 0 ? 20 : 10;
+                    if (_partialReadCount < requiredReads)
                     {
                         _logger.LogWarning(
-                            "[{Id}] PushPositions: PARTIAL-READ DROP GUARD triggered in C# — prev={Prev} tickets, now={Now} tickets (drop={Drop:P0}, count={Count}/3). Skipping _positions update.",
-                            Config.Id, prevCount, newPositions.Count, dropRatio, _partialReadCount
+                            "[{Id}] PushPositions: PARTIAL-READ DROP GUARD triggered in C# — prev={Prev} tickets, now={Now} tickets (drop={Drop:P0}, count={Count}/{Required}). Skipping _positions update.",
+                            Config.Id, prevCount, newPositions.Count, dropRatio, _partialReadCount, requiredReads
                         );
                         return;
                     }
-                    _logger.LogInformation("[{Id}] PushPositions: Drop confirmed over 3 consecutive reads — accepting new position count ({Now})", Config.Id, newPositions.Count);
+                    _logger.LogInformation("[{Id}] PushPositions: Drop confirmed over {Count} consecutive reads — accepting new position count ({Now})", Config.Id, _partialReadCount, newPositions.Count);
                 }
             }
 
