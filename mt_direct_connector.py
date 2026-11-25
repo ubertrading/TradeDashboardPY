@@ -1314,10 +1314,10 @@ class MT4DirectAccount:
                     continue
                 comment = o['Comment']
                 if comment_filter:
-                    comment_parts = [c.strip() for c in comment_filter.split(",") if c.strip()]
-                    match_blank = any(cp.lower() == "<blank>" for cp in comment_parts)
-                    parts = [cp for cp in comment_parts if cp.lower() != "<blank>"]
-                    if not ((match_blank and not comment.strip()) or any(cp in comment for cp in parts)):
+                    raw_parts = [c.strip() for c in comment_filter.split(",")]
+                    match_blank = any(cp.lower() in ("<blank>", "blank", '""', "''") or cp == "" for cp in raw_parts)
+                    parts = [cp for cp in raw_parts if cp and cp.lower() not in ("<blank>", "blank", '""', "''")]
+                    if not ((match_blank and not comment.strip()) or (parts and any(cp in comment for cp in parts))):
                         continue
                 side = "buy" if o['Type'].lower() in ('buy', '0', 'op_buy') else "sell"
                 oe = _parse_open_time(o.get('OpenTimeRaw') or o.get('OpenTime')) if (o.get('OpenTimeRaw') or o.get('OpenTime')) else None
@@ -3171,10 +3171,10 @@ class MT5DirectAccount:
                     continue
                 comment = o['Comment']
                 if comment_filter:
-                    comment_parts = [c.strip() for c in comment_filter.split(",") if c.strip()]
-                    match_blank = any(cp.lower() == "<blank>" for cp in comment_parts)
-                    parts = [cp for cp in comment_parts if cp.lower() != "<blank>"]
-                    if not ((match_blank and not comment.strip()) or any(cp in comment for cp in parts)):
+                    raw_parts = [c.strip() for c in comment_filter.split(",")]
+                    match_blank = any(cp.lower() in ("<blank>", "blank", '""', "''") or cp == "" for cp in raw_parts)
+                    parts = [cp for cp in raw_parts if cp and cp.lower() not in ("<blank>", "blank", '""', "''")]
+                    if not ((match_blank and not comment.strip()) or (parts and any(cp in comment for cp in parts))):
                         continue
                 otype = o['Type'].lower()
                 side = "buy" if otype in ('buy', '0', 'position_type_buy') else "sell"

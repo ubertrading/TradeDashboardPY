@@ -2875,6 +2875,10 @@ def _load_sessions():
                     if s.get("rollback_start_ts"):
                         s["rollback_start_ts"] = {}
                         app.logger.info("Reset rollback_start_ts for session %s", sid[:8])
+                    # Stale rollback_user_rejected cleanup: clear on restart if no active rollbacks pending
+                    if s.get("rollback_user_rejected") and not any(s.get("rollback_needed", {}).values()):
+                        s.pop("rollback_user_rejected", None)
+                        app.logger.info("Cleared stale rollback_user_rejected for session %s on startup", sid[:8])
                     # Clear stale rollback state for monitor-mode sessions.
                     # If a cycle was aborted mid-execution the session is set to
                     # action=monitor but rollback_needed may still hold counts from
@@ -9561,6 +9565,7 @@ def _run_hedge_monitor_all():
                         session["rollback_reason"] = rb_reasons
                         session.pop("imbalance_rebal_ts", None)
                         session.pop("_imbalance_first_seen_ts", None)
+                        session.pop("rollback_user_rejected", None)
                         try:
                             _send_telegram(
                                 f"⚠️ <b>GHOST-CLOSE REVERSED</b>: {_a}\n"
@@ -9577,13 +9582,6 @@ def _run_hedge_monitor_all():
 
             # Skip if there are pending rollback closes for ANY side
             if any(session.get("rollback_needed", {}).get(a, 0) > 0 for a in sides):
-                continue
-
-            # USER-REJECTED GUARD: if the user has ever declined a rollback for
-            # ANY account in this session, skip ALL imbalance detection.
-            # The user said "NO means NO" — don't re-detect any imbalance until
-            # the session is reimported (which creates a fresh session without the flag).
-            if session.get("rollback_user_rejected"):
                 continue
 
             # DATA FRESHNESS CHECK: Skip if any account lacks fresh broker data
@@ -9922,6 +9920,7 @@ def _run_hedge_monitor_all():
                         else:
                             # Fills balanced — clear imbalance debounce timestamp and auto-clear any pending structural rollbacks
                             session.pop("_imbalance_first_seen_ts", None)
+                            session.pop("rollback_user_rejected", None)
                             if session.get("rollback_needed") or session.get("rollback_tickets"):
                                 print(f"[HEDGE-REBAL] sid={sid[:8]}: Fills balanced ({net_1} vs {net_2}) — auto-clearing pending structural rollback")
                                 session["rollback_needed"] = {}
@@ -10054,6 +10053,7 @@ def _run_hedge_monitor_all():
                             session.get("rollback_start_ts", {}).pop(_oa, None)
                     session["rollback_needed"] = rb
                     session["rollback_tickets"] = rb_tickets
+                    session.pop("rollback_user_rejected", None)
                     # Rebuild acct_close_tickets after reversals
                     acct_close_tickets = set(_normalize_ticket(f["ticket"]) for f in session.get("close_fills", [])
                                              if f.get("account") == account)
@@ -17013,6 +17013,8 @@ def import_positions(strategy_id):
             return jsonify({"error": "Strategy not found"}), 404
         data = request.get_json(force=True) or {}
         comment_filter = data.get("comment_filter", "").strip()
+        comment_filter_1 = data.get("comment_filter_1", comment_filter).strip()
+        comment_filter_2 = data.get("comment_filter_2", comment_filter).strip()
         pair_filter = data.get("pair", "").strip()
         match_mode = data.get("match_mode", "ticket").strip()  # "ticket" or "lots"
         time_from = data.get("time_from", "").strip()  # ISO datetime string
@@ -17028,6 +17030,12 @@ def import_positions(strategy_id):
             "strategy_id": strategy_id,
             "accounts": [strat["account1"], strat["account2"]],
             "comment_filter": comment_filter,
+            "comment_filter_1": comment_filter_1,
+            "comment_filter_2": comment_filter_2,
+            "comment_filters": {
+                strat["account1"]: comment_filter_1,
+                strat["account2"]: comment_filter_2,
+            },
             "pair": pair_filter,
             "match_mode": match_mode,
             "time_from": time_from,
@@ -17046,7 +17054,7 @@ def import_positions(strategy_id):
             "ts": time.time(),
         }
         _log_event(None, "", "import_requested",
-                   f"strategy={strat['name']} comment_filter='{comment_filter}' pair='{pair_filter}' time={time_from or '*'}→{time_to or '*'} ticket1={ticket_from_1_str or '*'}→{ticket_to_1_str or '*'} ticket2={ticket_from_2_str or '*'}→{ticket_to_2_str or '*'}")
+                   f"strategy={strat['name']} comment1='{comment_filter_1}' comment2='{comment_filter_2}' pair='{pair_filter}' time={time_from or '*'}→{time_to or '*'} ticket1={ticket_from_1_str or '*'}→{ticket_to_1_str or '*'} ticket2={ticket_from_2_str or '*'}→{ticket_to_2_str or '*'}")
 
         # Auto-fetch positions from MT Direct or FIX accounts
         req = pending_position_reports[req_id]
@@ -17055,30 +17063,31 @@ def import_positions(strategy_id):
             direct_acct = mt_direct_manager.accounts.get(acct_id) if mt_direct_manager else None
             fix_acct = fix_manager.accounts.get(acct_id) if fix_manager else None
             iforex_acct = iforex_manager.accounts.get(acct_id) if ('iforex_manager' in globals() and iforex_manager) else None
+            acct_comment_filter = req["comment_filters"].get(acct_id, "")
             if direct_acct and direct_acct.connected and hasattr(direct_acct, 'get_positions_for_import'):
                 try:
-                    positions = direct_acct.get_positions_for_import(pair_filter, comment_filter)
-                    req["received"][acct_id] = positions
+                    positions = direct_acct.get_positions_for_import(pair_filter)
+                    req["received"][acct_id] = positions if isinstance(positions, list) else []
                     app.logger.info("[IMPORT] Auto-fetched %d positions from MT Direct %s",
-                                    len(positions), acct_id)
+                                    len(req["received"][acct_id]), acct_id)
                 except Exception as e:
                     app.logger.error("[IMPORT] Auto-fetch failed for %s: %s", acct_id, e)
                     waiting_for.append(acct_id)
             elif fix_acct and fix_acct.connected and hasattr(fix_acct, 'get_positions_for_import'):
                 try:
-                    positions = fix_acct.get_positions_for_import(pair_filter, comment_filter)
-                    req["received"][acct_id] = positions
+                    positions = fix_acct.get_positions_for_import(pair_filter)
+                    req["received"][acct_id] = positions if isinstance(positions, list) else []
                     app.logger.info("[IMPORT] Auto-fetched %d positions from FIX %s",
-                                    len(positions), acct_id)
+                                    len(req["received"][acct_id]), acct_id)
                 except Exception as e:
                     app.logger.error("[IMPORT] FIX Auto-fetch failed for %s: %s", acct_id, e)
                     waiting_for.append(acct_id)
             elif iforex_acct and iforex_acct.connected and hasattr(iforex_acct, 'get_positions_for_import'):
                 try:
-                    positions = iforex_acct.get_positions_for_import(pair_filter, comment_filter)
-                    req["received"][acct_id] = positions
+                    positions = iforex_acct.get_positions_for_import(pair_filter)
+                    req["received"][acct_id] = positions if isinstance(positions, list) else []
                     app.logger.info("[IMPORT] Auto-fetched %d positions from iFOREX %s",
-                                    len(positions), acct_id)
+                                    len(req["received"][acct_id]), acct_id)
                 except Exception as e:
                     app.logger.error("[IMPORT] iFOREX Auto-fetch failed for %s: %s", acct_id, e)
                     waiting_for.append(acct_id)
@@ -17190,8 +17199,8 @@ def _process_position_import(req):
         except Exception:
             pass
 
-    pos1_raw = req["received"].get(acct1, [])
-    pos2_raw = req["received"].get(acct2, [])
+    pos1_raw = [p for p in req["received"].get(acct1, []) if isinstance(p, dict)]
+    pos2_raw = [p for p in req["received"].get(acct2, []) if isinstance(p, dict)]
 
     # Filter by time range if specified
     # Positions without a valid open_epoch are EXCLUDED when a time filter is active,
@@ -17256,27 +17265,48 @@ def _process_position_import(req):
         pos1_raw = [p for p in pos1_raw if _sym_match(p.get("symbol", ""), pair_filter)]
         pos2_raw = [p for p in pos2_raw if _sym_match(p.get("symbol", ""), pair_filter)]
 
-    # Filter by comment if specified (supports comma-separated list)
-    if comment_filter:
-        comment_parts = [c.strip() for c in comment_filter.split(",") if c.strip()]
-        match_blank = any(cp.lower() == "<blank>" for cp in comment_parts)
-        comment_parts = [cp for cp in comment_parts if cp.lower() != "<blank>"]
-        
-        is_fix_1 = (fix_manager and acct1 in fix_manager.accounts)
-        is_fix_2 = (fix_manager and acct2 in fix_manager.accounts)
-        is_ifx_1 = ('iforex_manager' in globals() and iforex_manager and acct1 in iforex_manager.accounts)
-        is_ifx_2 = ('iforex_manager' in globals() and iforex_manager and acct2 in iforex_manager.accounts)
-        
-        # iFOREX and FIX accounts have no order comments — do not filter them out by comment
-        if not is_fix_1 and not is_ifx_1:
-            pos1_raw = [p for p in pos1_raw if (match_blank and not p.get("comment", "").strip()) or any(cp in p.get("comment", "") for cp in comment_parts)]
-        if not is_fix_2 and not is_ifx_2:
-            pos2_raw = [p for p in pos2_raw if (match_blank and not p.get("comment", "").strip()) or any(cp in p.get("comment", "") for cp in comment_parts)]
+    # Filter by comment if specified (supports comma-separated list, per-account)
+    comment_filters = req.get("comment_filters", {})
+    cf1 = comment_filters.get(acct1, req.get("comment_filter_1", comment_filter))
+    cf2 = comment_filters.get(acct2, req.get("comment_filter_2", comment_filter))
+
+    def _filter_positions_by_comment(positions, c_filter):
+        if not c_filter:
+            return positions
+        raw_parts = [c.strip() for c in c_filter.split(",")]
+        match_blank = any(cp.lower() in ("<blank>", "blank", '""', "''") or cp == "" for cp in raw_parts)
+        search_parts = [cp for cp in raw_parts if cp and cp.lower() not in ("<blank>", "blank", '""', "''")]
+        if not search_parts and match_blank:
+            return [p for p in positions if not str(p.get("comment", "")).strip()]
+        return [
+            p for p in positions
+            if (match_blank and not str(p.get("comment", "")).strip())
+            or (search_parts and any(cp in str(p.get("comment", "")) for cp in search_parts))
+        ]
+
+    is_fix_1 = (fix_manager and acct1 in fix_manager.accounts)
+    is_fix_2 = (fix_manager and acct2 in fix_manager.accounts)
+    is_ifx_1 = ('iforex_manager' in globals() and iforex_manager and acct1 in iforex_manager.accounts)
+    is_ifx_2 = ('iforex_manager' in globals() and iforex_manager and acct2 in iforex_manager.accounts)
+
+    # iFOREX and FIX accounts have no order comments — do not filter them out by comment
+    if not is_fix_1 and not is_ifx_1 and cf1:
+        pre1 = len(pos1_raw)
+        pos1_raw = _filter_positions_by_comment(pos1_raw, cf1)
+        app.logger.info("[IMPORT] Comment filter acct1 (%s): %d->%d (filter='%s')",
+                        acct1, pre1, len(pos1_raw), cf1)
+    if not is_fix_2 and not is_ifx_2 and cf2:
+        pre2 = len(pos2_raw)
+        pos2_raw = _filter_positions_by_comment(pos2_raw, cf2)
+        app.logger.info("[IMPORT] Comment filter acct2 (%s): %d->%d (filter='%s')",
+                        acct2, pre2, len(pos2_raw), cf2)
 
     # Check if any positions remain
     if not pos1_raw and not pos2_raw:
         msg = "No matching positions found on either account"
-        if comment_filter:
+        if cf1 or cf2:
+            msg += f" (comment filter: {acct1}='{cf1}', {acct2}='{cf2}')"
+        elif comment_filter:
             msg += f" (comment filter: '{comment_filter}')"
         if pair_filter:
             msg += f" (pair filter: '{pair_filter}')"
@@ -17311,7 +17341,16 @@ def _process_position_import(req):
         m = re.search(r'(\d+)$', acc)
         return m.group(1) if m else acc
 
-    comment = comment_filter if comment_filter else f"{_short_name(acct1)}-{_short_name(acct2)}"
+    if cf1 and cf2:
+        comment = cf1 if cf1 == cf2 else f"{cf1}-{cf2}"
+    elif cf1:
+        comment = cf1
+    elif cf2:
+        comment = cf2
+    elif comment_filter:
+        comment = comment_filter
+    else:
+        comment = f"{_short_name(acct1)}-{_short_name(acct2)}"
 
     match_mode = req.get("match_mode", "ticket")  # "ticket" or "lots"
     _acct1_netting = ea_account_info.get(acct1, {}).get("netting_mode", False)
@@ -17508,7 +17547,9 @@ def _process_position_import(req):
 
     if not created_sessions:
         msg = "No matching positions found on either account"
-        if comment_filter:
+        if cf1 or cf2:
+            msg += f" (comment filter: {acct1}='{cf1}', {acct2}='{cf2}')"
+        elif comment_filter:
             msg += f" (comment filter: '{comment_filter}')"
         if pair_filter:
             msg += f" (pair filter: '{pair_filter}')"
@@ -21881,9 +21922,18 @@ body.popout-strategy .cycle-reminder-banner,
       <div class="form-group">
         <label>
           <input type="checkbox" id="impUseComment" checked style="margin-right:6px;">
-          Filter by Comment
+          Filter by Comment <span style="font-size:0.7rem;color:var(--text2)">(per account)</span>
         </label>
-        <input type="text" id="impComment" placeholder="e.g. 12345-67890, 98765-43210">
+        <div id="impCommentFields" style="display:flex;gap:10px;flex-direction:column;margin-top:4px;">
+          <div style="border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
+            <div style="font-size:0.75rem;color:var(--accent);margin-bottom:4px;font-weight:600;" id="impCommentLabel1">Account 1</div>
+            <input type="text" id="impComment1" placeholder="e.g. 12345-67890, &lt;blank&gt;" style="width:100%;box-sizing:border-box;">
+          </div>
+          <div style="border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
+            <div style="font-size:0.75rem;color:var(--accent);margin-bottom:4px;font-weight:600;" id="impCommentLabel2">Account 2</div>
+            <input type="text" id="impComment2" placeholder="e.g. 12345-67890, &lt;blank&gt;" style="width:100%;box-sizing:border-box;">
+          </div>
+        </div>
       </div>
       <div class="form-group">
         <label>
@@ -24192,6 +24242,10 @@ function showImportModal() {
   if (!strat) return;
   document.getElementById('impPair').value = strat.pair || '';
   document.getElementById('impUseComment').checked = true;
+  document.getElementById('impCommentFields').style.display = 'flex';
+  document.getElementById('impUseComment').onchange = function() {
+    document.getElementById('impCommentFields').style.display = this.checked ? 'flex' : 'none';
+  };
   // Default comment: use login numbers (shorter, avoids MT4/MT5 truncation)
   function _shortName(acc) {
     const mtInfo = mt_direct_accounts_cache[acc];
@@ -24199,7 +24253,11 @@ function showImportModal() {
     const m = acc.match(/(\d+)$/);
     return m ? m[1] : acc;
   }
-  document.getElementById('impComment').value = _shortName(strat.account1) + '-' + _shortName(strat.account2);
+  const defaultComment = _shortName(strat.account1) + '-' + _shortName(strat.account2);
+  document.getElementById('impCommentLabel1').textContent = 'Acct 1: ' + _shortName(strat.account1);
+  document.getElementById('impCommentLabel2').textContent = 'Acct 2: ' + _shortName(strat.account2);
+  document.getElementById('impComment1').value = defaultComment;
+  document.getElementById('impComment2').value = defaultComment;
   // Reset time filter
   document.getElementById('impUseTime').checked = false;
   document.getElementById('impTimeFields').style.display = 'none';
@@ -24237,7 +24295,8 @@ async function startImport() {
   if (!currentStrategyId) return;
   const pair = document.getElementById('impPair').value.trim();
   const useComment = document.getElementById('impUseComment').checked;
-  const comment = useComment ? document.getElementById('impComment').value.trim() : '';
+  const comment1 = useComment ? document.getElementById('impComment1').value.trim() : '';
+  const comment2 = useComment ? document.getElementById('impComment2').value.trim() : '';
   const matchMode = document.querySelector('input[name="impMatchMode"]:checked')?.value || 'ticket';
   const useTime = document.getElementById('impUseTime').checked;
   const timeFrom = useTime ? document.getElementById('impTimeFrom').value : '';
@@ -24264,7 +24323,19 @@ async function startImport() {
     const res = await fetch('/api/strategies/' + currentStrategyId + '/import_positions', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ pair, comment_filter: comment, match_mode: matchMode, time_from: timeFrom, time_to: timeTo, ticket_from_1: ticketFrom1, ticket_to_1: ticketTo1, ticket_from_2: ticketFrom2, ticket_to_2: ticketTo2 })
+      body: JSON.stringify({
+        pair,
+        comment_filter_1: comment1,
+        comment_filter_2: comment2,
+        comment_filter: comment1 || comment2,
+        match_mode: matchMode,
+        time_from: timeFrom,
+        time_to: timeTo,
+        ticket_from_1: ticketFrom1,
+        ticket_to_1: ticketTo1,
+        ticket_from_2: ticketFrom2,
+        ticket_to_2: ticketTo2
+      })
     });
     const data = await res.json();
     if (data.error) {

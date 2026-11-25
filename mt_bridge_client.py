@@ -866,18 +866,23 @@ class MtBridgeAccount:
                 save_fn()
 
     def get_positions_for_import(self, pair_filter="", comment_filter=""):
-        """Get open positions in import-compatible format."""
+        """Get open positions in import-compatible format.
+        Pair is filtered at the bridge level; comment filtering is handled in Python
+        to support comma-separated lists, <blank>, and trailing commas.
+        """
         params = []
-
         if pair_filter:
-            params.append(f"pair={pair_filter}")
-        if comment_filter:
-            params.append(f"comment={comment_filter}")
+            params.append(f"pair={urllib.parse.quote(str(pair_filter))}")
         qs = "&".join(params)
         path = f"/api/accounts/{self.account_id}/import"
         if qs:
             path += f"?{qs}"
-        return _get(path, timeout=10) or []
+        res = _get(path, timeout=10)
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "error" in res:
+            logger.error("[%s] Bridge import error: %s", self.account_id, res["error"])
+        return []
 
     def get_deal_history(self, from_ts, to_ts, fee_keywords=None, exclude_balance=True, timeout=30, **kwargs):
         """Get deal history PnL totals.
