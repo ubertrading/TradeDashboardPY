@@ -1881,6 +1881,29 @@ class IForexAccountManager:
                                         and str(f.get("ticket")) not in new_cycle_tks
                                     ]
                                     acct_fills.sort(key=lambda f: (f.get("ts_epoch", 0) or 0, int(f.get("ticket") or 0)))
+
+                                    # Verify against open_pos to ensure we never target ghost/already-closed tickets
+                                    open_tks = {str(o.get("Ticket") or o.get("ticket")) for o in open_pos if (o.get("Ticket") or o.get("ticket"))}
+                                    if open_tks:
+                                        stale_fills = [f for f in acct_fills if str(f.get("ticket")) not in open_tks]
+                                        if stale_fills:
+                                            with self.dd.get("lock", threading.Lock()):
+                                                for sf in stale_fills:
+                                                    stk = sf.get("ticket")
+                                                    logger.warning(
+                                                        "[%s] iFOREX cycle_close: fill ticket %s not found in broker open orders (%d open) — marking externally closed without reopen",
+                                                        aid_, stk, len(open_tks)
+                                                    )
+                                                    sess_.setdefault("close_fills", []).append({
+                                                        "account": aid_,
+                                                        "ticket": stk,
+                                                        "price": None,
+                                                        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                        "ts_epoch": time.time(),
+                                                        "external": True,
+                                                    })
+                                            acct_fills = [f for f in acct_fills if str(f.get("ticket")) in open_tks]
+
                                     if idx < len(acct_fills):
                                         target = {"Ticket": str(acct_fills[idx].get("ticket"))}
                                         logger.info("[%s] iFOREX cycle_close: selected ticket %s at index %d", aid_, target["Ticket"], idx)
@@ -1931,6 +1954,27 @@ class IForexAccountManager:
                                 close_res = acct_.close_order(ticket, close_rate)
                                 status = "cycle_closed" if is_cycle_close else ("rollback_closed" if res_ == "rollback" else "closed")
                                 if close_res.get("status") == "ok":
+                                    if is_cycle_close and close_res.get("already_closed"):
+                                        logger.warning(
+                                            "[%s] iFOREX cycle_close: ticket %s was ALREADY closed on broker — skipping reopen phase to prevent position inflation",
+                                            aid_, ticket
+                                        )
+                                        with self.dd.get("lock", threading.Lock()):
+                                            sess_.setdefault("close_fills", []).append({
+                                                "account": aid_,
+                                                "ticket": ticket,
+                                                "price": None,
+                                                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                "ts_epoch": time.time(),
+                                                "external": True,
+                                            })
+                                            prog = sess_.get("cycle_progress", {})
+                                            prog["phase"] = "close"
+                                            prog.pop("open_dispatched", None)
+                                            sess_["cycle_progress"] = prog
+                                        in_flight.pop((sid_, aid_), None)
+                                        return
+
                                     # Remove from _open_orders and ea_account_info immediately
                                     with acct_._lock:
                                         acct_._open_orders = [o for o in acct_._open_orders if str(o.get("Ticket")) != str(ticket)]
@@ -1962,7 +2006,8 @@ class IForexAccountManager:
                                     if report:
                                         report({"session_id": sid_, "account": aid_, "status": status,
                                                 "ticket": str(ticket), "fill_price": exec_price,
-                                                "quote_price": market_rate, "lots": ls_})
+                                                "quote_price": market_rate, "lots": ls_,
+                                                "already_closed": close_res.get("already_closed", False)})
                                 else:
                                     logger.error("[%s] iFOREX close_order failed: %s", aid_, close_res)
                                     if report:

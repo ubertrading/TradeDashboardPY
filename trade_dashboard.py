@@ -7644,6 +7644,30 @@ def _cycle_handle_close(session, account, data, session_id, cmd_sent_ts=None):
     ticket = data.get("ticket")
     progress = session.get("cycle_progress", {})
 
+    # ── Already closed guard: reject reopen if ticket was already closed on broker ──
+    # Prevents position inflation when an order was already closed/gone before cycle close.
+    if data.get("already_closed"):
+        print(f"[CYCLE] Ticket {ticket} on {account} was ALREADY closed on broker — suppressing reopen (staying in close phase)")
+        _log_event(session_id, account, "cycle_close_already_closed",
+                   f"ticket={ticket} was already closed on broker — suppress reopen phase")
+        if ticket is not None:
+            confirmed_set = progress.setdefault("confirmed_closed_tickets", [])
+            if str(ticket) not in confirmed_set:
+                confirmed_set.append(str(ticket))
+            session.setdefault("close_fills", []).append({
+                "account": account,
+                "ticket": ticket,
+                "price": None,
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "ts_epoch": time.time(),
+                "external": True,
+            })
+        progress["phase"] = "close"
+        progress.pop("open_dispatched", None)
+        session["cycle_progress"] = progress
+        _save_sessions()
+        return True
+
     # ── Deduplication guard: reject if this ticket's close was already processed ──
     # This prevents a duplicate close confirmation (from a retried close command) from
     # switching phase→open a second time and dispatching an extra open order.
@@ -12194,6 +12218,27 @@ def _should_issue_command(session, account):
             and str(f.get("ticket")) not in closed_tickets_set
             and str(f.get("ticket")) not in new_cycle_tks
         ]
+
+        # Guard against ghost fills: if broker has confirmed open tickets, exclude any fills not open on broker
+        ea_info = ea_account_info.get(cycle_account, {})
+        ea_open_raw = ea_info.get("open_tickets")
+        if ea_open_raw is not None and len(ea_open_raw) > 0:
+            ea_open_set = set(_normalize_ticket(t) for t in ea_open_raw)
+            ghost_fills = [f for f in acct_fills if _normalize_ticket(f.get("ticket")) not in ea_open_set]
+            if ghost_fills:
+                for gf in ghost_fills:
+                    gtk = gf.get("ticket")
+                    print(f"[CYCLE-GHOST-GUARD] acct={cycle_account}: fill ticket={gtk} not in broker open tickets ({len(ea_open_set)} open) — marking externally closed")
+                    session.setdefault("close_fills", []).append({
+                        "account": cycle_account,
+                        "ticket": gtk,
+                        "price": None,
+                        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "ts_epoch": time.time(),
+                        "external": True,
+                    })
+                    closed_tickets_set.add(str(gtk))
+                acct_fills = [f for f in acct_fills if _normalize_ticket(f.get("ticket")) in ea_open_set]
         def _clm_sort_key(f):
             ep = f.get("ts_epoch", 0) or 0
             if ep == 0:
@@ -12435,6 +12480,27 @@ def _should_issue_command(session, account):
             and str(f.get("ticket")) not in closed_tickets_set
             and str(f.get("ticket")) not in new_cycle_tks
         ]
+
+        # Guard against ghost fills: if broker has confirmed open tickets, exclude any fills not open on broker
+        ea_info = ea_account_info.get(cycle_account, {})
+        ea_open_raw = ea_info.get("open_tickets")
+        if ea_open_raw is not None and len(ea_open_raw) > 0:
+            ea_open_set = set(_normalize_ticket(t) for t in ea_open_raw)
+            ghost_fills = [f for f in acct_fills if _normalize_ticket(f.get("ticket")) not in ea_open_set]
+            if ghost_fills:
+                for gf in ghost_fills:
+                    gtk = gf.get("ticket")
+                    print(f"[CYCLE-GHOST-GUARD] acct={cycle_account}: fill ticket={gtk} not in broker open tickets ({len(ea_open_set)} open) — marking externally closed")
+                    session.setdefault("close_fills", []).append({
+                        "account": cycle_account,
+                        "ticket": gtk,
+                        "price": None,
+                        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "ts_epoch": time.time(),
+                        "external": True,
+                    })
+                    closed_tickets_set.add(str(gtk))
+                acct_fills = [f for f in acct_fills if _normalize_ticket(f.get("ticket")) in ea_open_set]
         # Sort oldest-first so cycle processes the oldest positions first.
         # Secondary key: ticket number (monotonically increasing in MT4/MT5) guarantees
         # correct order even when all ts_epoch values collapse to the same second
@@ -12717,6 +12783,27 @@ def _should_issue_command(session, account):
             and str(f.get("ticket")) not in closed_tickets_set
             and str(f.get("ticket")) not in new_cycle_tks
         ]
+
+        # Guard against ghost fills: if broker has confirmed open tickets, exclude any fills not open on broker
+        ea_info = ea_account_info.get(cycle_account, {})
+        ea_open_raw = ea_info.get("open_tickets")
+        if ea_open_raw is not None and len(ea_open_raw) > 0:
+            ea_open_set = set(_normalize_ticket(t) for t in ea_open_raw)
+            ghost_fills = [f for f in acct_fills if _normalize_ticket(f.get("ticket")) not in ea_open_set]
+            if ghost_fills:
+                for gf in ghost_fills:
+                    gtk = gf.get("ticket")
+                    print(f"[CYCLE-GHOST-GUARD] acct={cycle_account}: fill ticket={gtk} not in broker open tickets ({len(ea_open_set)} open) — marking externally closed")
+                    session.setdefault("close_fills", []).append({
+                        "account": cycle_account,
+                        "ticket": gtk,
+                        "price": None,
+                        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "ts_epoch": time.time(),
+                        "external": True,
+                    })
+                    closed_tickets_set.add(str(gtk))
+                acct_fills = [f for f in acct_fills if _normalize_ticket(f.get("ticket")) in ea_open_set]
         def _cl_fill_sort_key(f):
             # Primary: ts_epoch (reliably set at import/fill time as broker open epoch)
             ep = f.get("ts_epoch", 0) or 0
