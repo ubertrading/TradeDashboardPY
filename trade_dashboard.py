@@ -17341,16 +17341,23 @@ def _process_position_import(req):
         m = re.search(r'(\d+)$', acc)
         return m.group(1) if m else acc
 
-    if cf1 and cf2:
-        comment = cf1 if cf1 == cf2 else f"{cf1}-{cf2}"
-    elif cf1:
-        comment = cf1
-    elif cf2:
-        comment = cf2
-    elif comment_filter:
-        comment = comment_filter
+    default_comment = f"{_short_name(acct1)}-{_short_name(acct2)}"
+    def _clean_filter_tag(tag):
+        if not tag:
+            return ""
+        parts = [p.strip() for p in tag.split(",") if p.strip() and p.strip().lower() not in ("<blank>", "blank")]
+        return parts[0] if parts else ""
+
+    clean_tag1 = _clean_filter_tag(cf1)
+    clean_tag2 = _clean_filter_tag(cf2)
+    if clean_tag1 and clean_tag2:
+        comment = clean_tag1 if clean_tag1 == clean_tag2 else default_comment
+    elif clean_tag1:
+        comment = clean_tag1
+    elif clean_tag2:
+        comment = clean_tag2
     else:
-        comment = f"{_short_name(acct1)}-{_short_name(acct2)}"
+        comment = default_comment
 
     match_mode = req.get("match_mode", "ticket")  # "ticket" or "lots"
     _acct1_netting = ea_account_info.get(acct1, {}).get("netting_mode", False)
