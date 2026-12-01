@@ -41,6 +41,7 @@ stats/
 temp/
 *.sqlite3
 *.db
+MT-DLLS/old/mt5api_*.dll
 
 # Environment variables
 .env

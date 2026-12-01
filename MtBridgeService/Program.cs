@@ -692,9 +692,9 @@ public class MtAccount
         }) { IsBackground = true };
 
         connectThread.Start();
-        if (!connectThread.Join(TimeSpan.FromSeconds(15)))
+        if (!connectThread.Join(TimeSpan.FromSeconds(35)))
         {
-            _lastError = "Connect() timed out after 15s";
+            _lastError = "Connect() timed out after 35s";
             _logger.LogWarning("[{Id}] {Error}", Config.Id, _lastError);
             try { _mt5.Disconnect(); } catch { }
             _mt5 = null;
@@ -748,18 +748,11 @@ public class MtAccount
         _mt5.OnQuote += OnMt5Quote;
         _mt5.OnOrderUpdate += OnMt5OrderUpdate;
 
-        // Proactively unsubscribe unneeded symbols, then subscribe only to active open positions
+        // Proactively subscribe only to active open positions
         ThreadPool.QueueUserWorkItem(_ =>
         {
             try
             {
-                if (_mt5?.Symbols?.Infos != null)
-                {
-                    foreach (var sym in _mt5.Symbols.Infos.Keys)
-                    {
-                        try { _mt5.Unsubscribe(sym); } catch { }
-                    }
-                }
                 var posSymbols = _positions.Values
                     .Select(p => p.Symbol)
                     .Where(s => !string.IsNullOrWhiteSpace(s))
@@ -1139,48 +1132,56 @@ public class MtAccount
             var newPositions = new Dictionary<long, PositionData>();
             if (IsMt5 && _mt5 != null)
             {
-                foreach (var order in _mt5.GetOpenedOrders())
+                var openedOrders = _mt5.GetOpenedOrders();
+                if (openedOrders != null)
                 {
-                    var isBuy = order.OrderType == mtapi.mt5.OrderType.Buy;
-                    var isSell = order.OrderType == mtapi.mt5.OrderType.Sell;
-                    if (!isBuy && !isSell) continue; // skip pending orders
-                    newPositions[order.Ticket] = new PositionData
+                    foreach (var order in openedOrders)
                     {
-                        Ticket = order.Ticket,
-                        Symbol = order.Symbol,
-                        Side = isBuy ? "buy" : "sell",
-                        Lots = order.Lots,
-                        OpenPrice = order.OpenPrice,
-                        OpenTime = order.OpenTime.ToString("o"),
-                        Profit = order.Profit,
-                        Swap = order.Swap,
-                        Comment = order.Comment ?? "",
-                        TakeProfit = order.TakeProfit,
-                        StopLoss = order.StopLoss
-                    };
+                        var isBuy = order.OrderType == mtapi.mt5.OrderType.Buy;
+                        var isSell = order.OrderType == mtapi.mt5.OrderType.Sell;
+                        if (!isBuy && !isSell) continue; // skip pending orders
+                        newPositions[order.Ticket] = new PositionData
+                        {
+                            Ticket = order.Ticket,
+                            Symbol = order.Symbol,
+                            Side = isBuy ? "buy" : "sell",
+                            Lots = order.Lots,
+                            OpenPrice = order.OpenPrice,
+                            OpenTime = order.OpenTime.ToString("o"),
+                            Profit = order.Profit,
+                            Swap = order.Swap,
+                            Comment = order.Comment ?? "",
+                            TakeProfit = order.TakeProfit,
+                            StopLoss = order.StopLoss
+                        };
+                    }
                 }
             }
             else if (_mt4 != null)
             {
-                foreach (var order in _mt4.GetOpenedOrders())
+                var openedOrders = _mt4.GetOpenedOrders();
+                if (openedOrders != null)
                 {
-                    var isBuy = order.Type == TradingAPI.MT4Server.Op.Buy;
-                    var isSell = order.Type == TradingAPI.MT4Server.Op.Sell;
-                    if (!isBuy && !isSell) continue; // skip pending orders
-                    newPositions[order.Ticket] = new PositionData
+                    foreach (var order in openedOrders)
                     {
-                        Ticket = order.Ticket,
-                        Symbol = order.Symbol,
-                        Side = isBuy ? "buy" : "sell",
-                        Lots = order.Lots,
-                        OpenPrice = order.OpenPrice,
-                        OpenTime = order.OpenTime.ToString("o"),
-                        Profit = order.Profit,
-                        Swap = order.Swap,
-                        Comment = order.Comment ?? "",
-                        TakeProfit = order.TakeProfit,
-                        StopLoss = order.StopLoss
-                    };
+                        var isBuy = order.Type == TradingAPI.MT4Server.Op.Buy;
+                        var isSell = order.Type == TradingAPI.MT4Server.Op.Sell;
+                        if (!isBuy && !isSell) continue; // skip pending orders
+                        newPositions[order.Ticket] = new PositionData
+                        {
+                            Ticket = order.Ticket,
+                            Symbol = order.Symbol,
+                            Side = isBuy ? "buy" : "sell",
+                            Lots = order.Lots,
+                            OpenPrice = order.OpenPrice,
+                            OpenTime = order.OpenTime.ToString("o"),
+                            Profit = order.Profit,
+                            Swap = order.Swap,
+                            Comment = order.Comment ?? "",
+                            TakeProfit = order.TakeProfit,
+                            StopLoss = order.StopLoss
+                        };
+                    }
                 }
             }
 

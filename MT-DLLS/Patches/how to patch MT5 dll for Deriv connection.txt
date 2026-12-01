@@ -1,0 +1,66 @@
+Here is a complete summary of what was changed and a step-by-step guide on how to patch future MT5 DLL updates.
+
+Part 1: Summary of What Was Changed
+
+The connection failures specific to Deriv were caused by two things: wire protocol flight expectations in the low-level handshake and gateway flooding in the bridge service.
+
+1. Low-Level MT5 Protocol (CustomMt5 / mt5api.dll)
+Restored the Two-Flight Handshake (Connection.cs):
+For standard brokers, a single configuration flight suffices. Deriv’s multi-region access cluster (AWS Global Accelerator / Singapore / London) requires the full two-flight sequence.
+Flight 1: Packet 105 with license sections [8, 9, 67225, 67256, 67252, 10, 67226, 7, 67227, 67216, 4252], Packet 106 (order book initialization), and Packet 101 (history burst cmds 32 & 33).
+Flight 2: Second Packet 105 with section 84 appended, second Packet 106, and second Packet 101. Without this second flight, Deriv acknowledged the config but sent a TCP FIN within 35–170 ms.
+Stream Transition & Account Loading (CmdHandler.cs & AccountLoader.cs):
+In Deriv's wire protocol, non-12 packets (such as cmd=105, cmd=51, and cmd=53 news frames) arrive interleaved before Packet 12 finishes.
+Handled this boundary so the parser transitions cleanly into parsing 0x25 (account details), 0x1F (open orders), and 0x24 (deals) rather than aborting the stream prematurely.
+Keepalive Heartbeat:
+Ensured type=10 ping packets run every 3 seconds to keep Deriv's edge proxy from timing out the TCP socket.
+2. Service-Level Adjustments (MtBridgeService/Program.cs)
+Removed Aggressive Unsubscribe Loop:
+MtBridgeService previously looped over all 270 symbols immediately upon connecting to issue Unsubscribe(sym). Sending 270 unsubscribe packets in a tight loop flooded Deriv’s gateway, triggering an immediate socket drop. Only active position symbols are now managed.
+Increased Connection Timeout:
+Increased the connection join timeout from 15s to 35s to allow large broker catalogs (270 symbols + 20 open positions) to download and decrypt without timing out.
+Null Safety:
+Added defensive null checks around GetOpenedOrders() during initial state synchronization.
+Part 2: How to Patch Future MT5 DLL Updates
+
+When you receive a newer upstream mt5api.dll (for example, to support newer MetaQuotes server builds), follow this workflow:
+
+Step 1: Decompile the New Vendor DLL
+
+You can decompile the new mt5api.dll into C# source using ilspycmd (or the ILSpy / dnSpy GUI):
+
+powershell
+dotnet tool install -g ilspycmd
+ilspycmd -p -o D:\NewMt5Source path\to\new\mt5api.dll
+Step 2: Compare Against the Working Source
+
+Compare D:\NewMt5Source against the working source tree (scratch\CustomMt5). The modifications are concentrated in three files:
+
+Connection.cs:
+License / Session Hook: Ensure RequestTradeInfo() calls LoginIdPath (your license server at http://107.161.75.156:6902/session) to retrieve loginId, loginIdEx, and sboxHex.
+Flight Packets: Look for where Packet 105 is sent after Packet 12. Verify it sends both flights (including section 84, Packet 106, and the Packet 101 history bursts) if the broker is FB80.
+AccountLoader.cs:
+Look at the packet reading loop. Ensure non-12 packet detection doesn't throw or discard the account structure bytes (0x25, 0x1F, 0x24).
+CmdHandler.cs:
+Ensure KeepAliveAsync regularly sends type=10 packets.
+Step 3: Compile the Patched DLL
+
+Compile the updated C# project in Release mode:
+
+powershell
+dotnet build scratch\CustomMt5\CustomMt5.csproj -c Release
+
+The output file will be: scratch\CustomMt5\bin\Release\net8.0\mt5api.dll
+
+Step 4: Deploy and Rebuild MtBridgeService
+
+Copy the compiled DLL into MT-DLLS and rebuild MtBridgeService:
+
+powershell
+# 1. Overwrite the shared library
+Copy-Item "scratch\CustomMt5\bin\Release\net8.0\mt5api.dll" "D:\Documents\dev\TradeDashboard\TradeDashboardPY\MT-DLLS\mt5api.dll" -Force
+# 2. Rebuild MtBridgeService
+cd D:\Documents\dev\TradeDashboard\TradeDashboardPY\MtBridgeService
+dotnet build -c Release
+
+Once rebuilt, starting MtBridgeService (or restarting it via mt_bridge_client.py / Python dashboard) will automatically use the new patched build.
