@@ -710,6 +710,7 @@ def _check_session_completion(session):
                 session["errors"][acc] = []
                 session["spread_rejects"][acc] = 0
             session["close_count"] = None
+            session.pop("close_start_closed", None)
             session["fills"] = []
             session["last_trade_ts"] = {}
             session["status"] = "active"

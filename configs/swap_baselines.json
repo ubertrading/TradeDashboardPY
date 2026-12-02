@@ -309,87 +309,87 @@
   },
   "DEMO-MT4-1218954455:AUDCHF": {
     "account": "DEMO-MT4-1218954455",
-    "swap_long": 10.064078401809272,
-    "swap_short": -13.54602152011514,
+    "swap_long": 11.409769043178883,
+    "swap_short": -14.913837932827658,
     "symbol": "AUDCHF",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT4-1218954455:AUDJPY": {
     "account": "DEMO-MT4-1218954455",
-    "swap_long": -1.5,
-    "swap_short": -1.5,
+    "swap_long": 8.116288469853922,
+    "swap_short": -11.304387061599346,
     "symbol": "AUDJPY",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT4-1218954455:GBPCHF": {
     "account": "DEMO-MT4-1218954455",
-    "swap_long": 9.019514734217903,
-    "swap_short": -12.312792226767971,
+    "swap_long": 9.543829569912086,
+    "swap_short": -12.881779463935578,
     "symbol": "GBPCHF",
-    "ts": 1788556873.7039902
+    "ts": 1795964501.111677
   },
   "DEMO-MT4-1218954455:GBPJPY": {
     "account": "DEMO-MT4-1218954455",
-    "swap_long": -1.5,
-    "swap_short": -1.5,
+    "swap_long": 6.154061289859922,
+    "swap_short": -9.369538298248717,
     "symbol": "GBPJPY",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT4-1218954455:USDCHF": {
     "account": "DEMO-MT4-1218954455",
-    "swap_long": 9.690475319704007,
-    "swap_short": -13.021480993831224,
+    "swap_long": 9.629354811685436,
+    "swap_short": -12.978899115510288,
     "symbol": "USDCHF",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT4-1218954455:USDJPY": {
     "account": "DEMO-MT4-1218954455",
-    "swap_long": -1.5,
-    "swap_short": -1.5000031772862163,
+    "swap_long": 6.355216473370999,
+    "swap_short": -9.50617717738444,
     "symbol": "USDJPY",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT5-52769010:AUDCHF": {
     "account": "DEMO-MT5-52769010",
-    "swap_long": 4.862,
-    "swap_short": -9.348,
+    "swap_long": 5.391,
+    "swap_short": -9.977,
     "symbol": "AUDCHF",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT5-52769010:AUDJPY": {
     "account": "DEMO-MT5-52769010",
-    "swap_long": 7.624,
-    "swap_short": -12.484,
+    "swap_long": 8.136,
+    "swap_short": -13.09,
     "symbol": "AUDJPY",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT5-52769010:GBPCHF": {
     "account": "DEMO-MT5-52769010",
-    "swap_long": 6.037,
-    "swap_short": -18.845,
+    "swap_long": 6.561,
+    "swap_short": -19.591,
     "symbol": "GBPCHF",
-    "ts": 1789352176.0468526
+    "ts": 1795964501.111677
   },
   "DEMO-MT5-52769010:GBPJPY": {
     "account": "DEMO-MT5-52769010",
-    "swap_long": 10.019,
-    "swap_short": -21.184,
+    "swap_long": 11.124,
+    "swap_short": -22.583,
     "symbol": "GBPJPY",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT5-52769010:USDCHF": {
     "account": "DEMO-MT5-52769010",
-    "swap_long": 6.121,
-    "swap_short": -13.045,
+    "swap_long": 6.3,
+    "swap_short": -13.299,
     "symbol": "USDCHF",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "DEMO-MT5-52769010:USDJPY": {
     "account": "DEMO-MT5-52769010",
-    "swap_long": 8.176,
-    "swap_short": -16.914,
+    "swap_long": 8.397,
+    "swap_short": -17.193,
     "symbol": "USDJPY",
-    "ts": 1790092568.2430544
+    "ts": 1795964501.111677
   },
   "HU-1-A-SQ2200508:AUDCHF": {
     "account": "HU-1-A-SQ2200508",

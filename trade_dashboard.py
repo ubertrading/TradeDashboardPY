@@ -1942,6 +1942,16 @@ def _is_account_connected(aid):
     try:
         acc_str = str(aid).strip()
         label = get_account_label(aid)
+        now_ts = time.time()
+
+        # Check explicit positions_unknown or disconnected flag in ea_account_info first
+        with lock:
+            for k, info in ea_account_info.items():
+                if k in (aid, acc_str, label) or info.get("label") in (aid, acc_str, label) or str(info.get("login") or "") in (aid, acc_str, label):
+                    if info.get("positions_unknown") is True:
+                        return False
+                    if info.get("connected") is False or info.get("online") is False:
+                        return False
 
         if mt_direct_manager:
             for k, acct in mt_direct_manager.accounts.items():
@@ -1995,16 +2005,24 @@ def _is_account_connected(aid):
                     else:
                         return False
 
+        # EA heartbeats check
+        for k in (aid, acc_str, label):
+            if k in ea_heartbeats:
+                if (now_ts - ea_heartbeats[k]) < 45:
+                    return True
+                else:
+                    return False
+
         with lock:
             # EA accounts check
             for k, info in ea_account_info.items():
                 if k in (aid, acc_str, label) or info.get("label") in (aid, acc_str, label) or str(info.get("login") or "") in (aid, acc_str, label):
                     is_online_flag = bool(info.get("online") or info.get("connected"))
-                    ts_epoch = info.get("ts_epoch") or info.get("ts")
+                    ts_epoch = info.get("ts_epoch") or info.get("ts") or info.get("last_update")
                     is_fresh = False
                     if ts_epoch:
                         try:
-                            is_fresh = (time.time() - float(ts_epoch) < 120)
+                            is_fresh = (now_ts - float(ts_epoch) < 45)
                         except Exception:
                             pass
                     if is_online_flag and is_fresh:
@@ -5953,7 +5971,7 @@ _DEFAULT_SETTINGS = {
     "swap_alert_instruments": "",  # comma-separated instruments to track swaps (e.g. "USDJPY,USDCHF,XAUUSD")
     "swap_alert_enabled": False,  # enable/disable swap change alerts
     "swap_missing_alert_enabled": True,  # enable/disable missing swap alerts for non-swapfree accounts
-    "swap_negative_alert_enabled": True,  # alert when a non-swapfree account has negative total swap on open positions
+    "swap_negative_alert_enabled": True,  # alert when any account (swap-free or non-swapfree) is charging swap
     "swap_alert_pct": 10,  # percentage change threshold to trigger swap alert
     "swap_alert_interval_min": 60,  # how often to check swap rates (minutes)
     "theme_colors": {},  # CSS variable overrides for dashboard theme
@@ -7333,91 +7351,295 @@ threading.Thread(target=_disbalance_alert_loop, daemon=True, name="DisbalanceAle
 
 
 
-# ─── Negative Swap Alert ─────────────────────────────────────────────────────
+# ─── Negative Swap / Swap Charged Alert ──────────────────────────────────────
 _negative_swap_alert_cooldowns = {}  # account_id -> last alert timestamp
 _NEGATIVE_SWAP_ALERT_COOLDOWN_SEC = 3600  # maximum 1 alert per hour per account
+_NEGATIVE_SWAP_CHECK_INTERVAL_SEC = 60    # check every 60 seconds
+_prev_ticket_swaps = {}   # account_id -> {ticket_str: float}
+_prev_netting_swaps = {}  # account_id -> (total_swap, abs_lots, pos_count)
+
+
+def _extract_account_swap_metrics(info):
+    """Extract (total_swap, pos_count, neg_instruments, ticket_swaps, ticket_symbols, abs_lots) from account info."""
+    pos_val = info.get("position_details") or []
+    pos_dict = info.get("positions") if isinstance(info.get("positions"), dict) else {}
+    sbi = info.get("swap_by_instrument") or {}
+
+    counted = 0
+    if isinstance(pos_val, list) and pos_val:
+        counted = len(pos_val)
+    elif pos_dict:
+        counted = len(pos_dict)
+    elif not isinstance(info.get("positions"), dict):
+        try:
+            counted = int(info.get("positions") or 0)
+        except (TypeError, ValueError):
+            counted = 0
+    if counted == 0 and info.get("open_tickets"):
+        counted = len(info.get("open_tickets"))
+
+    ticket_swaps = {}
+    ticket_symbols = {}
+    has_per_pos_swap = False
+    per_pos_sum = 0.0
+
+    if isinstance(pos_val, list) and pos_val:
+        for p in pos_val:
+            if not isinstance(p, dict):
+                continue
+            if "swap" in p and p.get("swap") is not None:
+                has_per_pos_swap = True
+                s_val = float(p.get("swap") or 0.0)
+                per_pos_sum += s_val
+                if p.get("ticket") is not None:
+                    tk = str(p["ticket"])
+                    ticket_swaps[tk] = s_val
+                    ticket_symbols[tk] = str(p.get("symbol") or "")
+
+    if not ticket_swaps and pos_dict:
+        dict_sum = 0.0
+        dict_has_swap = False
+        for tk, p in pos_dict.items():
+            if not isinstance(p, dict):
+                continue
+            if "swap" in p and p.get("swap") is not None:
+                dict_has_swap = True
+                s_val = float(p.get("swap") or 0.0)
+                dict_sum += s_val
+                tk_str = str(tk)
+                ticket_swaps[tk_str] = s_val
+                ticket_symbols[tk_str] = str(p.get("symbol") or "")
+        if not has_per_pos_swap and dict_has_swap:
+            has_per_pos_swap = True
+            per_pos_sum = dict_sum
+
+    raw_total = info.get("total_swap")
+    if raw_total is not None:
+        total_swap = float(raw_total)
+    elif has_per_pos_swap:
+        total_swap = round(per_pos_sum, 2)
+    else:
+        total_swap = None
+
+    neg_instruments = {}
+    if isinstance(sbi, dict):
+        for sym, val in sbi.items():
+            if val is not None:
+                fval = float(val)
+                if fval < -0.005:
+                    neg_instruments[str(sym)] = round(fval, 2)
+
+    abs_lots = 0.0
+    lbi = info.get("lots_by_instrument") or {}
+    if isinstance(lbi, dict) and lbi:
+        for vals in lbi.values():
+            if isinstance(vals, dict):
+                abs_lots += abs(float(vals.get("buy", 0.0) or 0.0)) + abs(float(vals.get("sell", 0.0) or 0.0))
+    elif info.get("total_lots") is not None:
+        try:
+            abs_lots = abs(float(info.get("total_lots") or 0.0))
+        except (TypeError, ValueError):
+            abs_lots = 0.0
+
+    return total_swap, counted, neg_instruments, ticket_swaps, ticket_symbols, round(abs_lots, 4)
+
 
 def _check_negative_swap_alerts():
-    """Alert when a non-swapfree account has a net negative total swap on open positions.
+    """Alert when ANY connected account (swap-free or non-swapfree) is being CHARGED swap.
 
-    Runs periodically (called from _swap_monitor_loop or manually via test endpoint).
-    Swapfree-marked accounts are always excluded.
+    Triggers on:
+      - Negative net open swap (total_swap < -0.005)
+      - Negative per-instrument swap (swap_by_instrument[sym] < -0.005)
+      - Negative swap charge on an open ticket / non-shrinking netting position
+    Positive (paying) swap and zero swap do NOT trigger alerts.
     A 1-hour cooldown per account prevents repeated alerts.
     """
     if not dashboard_settings.get("swap_negative_alert_enabled", True):
         app.logger.info("[SWAP-NEG-ALERT] Negative swap alerts disabled in settings.")
         return
 
-    all_accounts = {}
     with lock:
-        for acct_id, info in ea_account_info.items():
-            all_accounts[acct_id] = dict(info)
-    for acct_id, info in manual_accounts.items():
-        if acct_id not in all_accounts:
+        ea_snap = {k: dict(v) for k, v in ea_account_info.items()}
+        man_snap = {k: dict(v) for k, v in manual_accounts.items()}
+
+    all_accounts = {acct_id: dict(info) for acct_id, info in ea_snap.items()}
+
+    for mgr in (
+        fix_manager if 'fix_manager' in globals() else None,
+        mt_direct_manager if 'mt_direct_manager' in globals() else None,
+        iforex_manager if 'iforex_manager' in globals() else None,
+    ):
+        if not mgr:
+            continue
+        try:
+            for acct_id, st in mgr.get_status().items():
+                entry = all_accounts.setdefault(acct_id, {})
+                for k in ("label", "group_label", "swapfree", "account_currency", "total_lots"):
+                    if st.get(k) is not None and not entry.get(k):
+                        entry[k] = st[k]
+                if st.get("total_swap") is not None:
+                    entry["total_swap"] = st["total_swap"]
+                if "positions" not in entry and st.get("positions") is not None:
+                    entry["positions"] = st["positions"]
+        except Exception as e:
+            app.logger.debug("[SWAP-NEG-ALERT] Manager status merge error: %s", e)
+
+    # Track known aliases so manual_accounts doesn't duplicate a direct/EA account
+    known_aliases = set(all_accounts.keys())
+    for aid, einfo in all_accounts.items():
+        for ak in (einfo.get("label"), einfo.get("login"), einfo.get("account_number")):
+            if ak:
+                known_aliases.add(str(ak))
+    for acct_id, info in man_snap.items():
+        if acct_id not in all_accounts and str(acct_id) not in known_aliases:
             all_accounts[acct_id] = dict(info)
 
     now = time.time()
 
     for acct_id, info in all_accounts.items():
-        if _is_account_swapfree(acct_id):
-            continue
         if not _is_account_connected(acct_id):
             continue
         if not _account_has_positions(acct_id):
+            _prev_ticket_swaps.pop(acct_id, None)
+            _prev_netting_swaps.pop(acct_id, None)
             continue
 
-        pos_val  = info.get("position_details") or []
-        pos_dict = info.get("positions") or {}
+        total_swap, counted, neg_instruments, ticket_swaps, ticket_symbols, abs_lots = _extract_account_swap_metrics(info)
+        if counted == 0 and total_swap is None and not neg_instruments:
+            continue
 
-        # Tally total swap across all open positions
-        total_swap = 0.0
-        counted = 0
-        if isinstance(pos_val, list) and pos_val:
-            for p in pos_val:
-                total_swap += float(p.get("swap", 0.0) or 0.0)
-                counted += 1
-        elif isinstance(pos_dict, dict) and pos_dict:
-            for p in pos_dict.values():
-                total_swap += float(p.get("swap", 0.0) or 0.0)
-                counted += 1
+        label = info.get("label") or get_account_label(acct_id) or acct_id
+        is_swapfree = (
+            _is_account_swapfree(acct_id, snap_manual=man_snap, snap_ea_info=ea_snap)
+            or (label != acct_id and _is_account_swapfree(label, snap_manual=man_snap, snap_ea_info=ea_snap))
+        )
 
-        if counted == 0:
-            continue  # no open positions
+        # Detect newly charged swap on still-open positions (catches rollover debits even if net swap > 0)
+        ticket_charges = []
+        netting_charge_delta = 0.0
+        if ticket_swaps:
+            prev_map = _prev_ticket_swaps.get(acct_id, {})
+            for tk, curr_s in ticket_swaps.items():
+                if tk in prev_map:
+                    delta_s = curr_s - prev_map[tk]
+                    if delta_s < -0.005:
+                        ticket_charges.append((tk, prev_map[tk], curr_s, round(delta_s, 2), ticket_symbols.get(tk, "")))
+            _prev_ticket_swaps[acct_id] = ticket_swaps
+            _prev_netting_swaps.pop(acct_id, None)
+        elif total_swap is not None:
+            prev_net = _prev_netting_swaps.get(acct_id)
+            if prev_net is not None:
+                prev_tot, prev_lots, prev_cnt = prev_net
+                if abs_lots >= prev_lots - 0.001 and counted >= prev_cnt and (total_swap - prev_tot) < -0.005:
+                    netting_charge_delta = round(total_swap - prev_tot, 2)
+            _prev_netting_swaps[acct_id] = (total_swap, abs_lots, counted)
 
-        if total_swap >= 0:
-            continue  # not negative — all good
+        is_neg_total = (total_swap is not None and total_swap < -0.005)
+        is_charging = is_neg_total or bool(neg_instruments) or bool(ticket_charges) or (netting_charge_delta < -0.005)
+        if not is_charging:
+            continue  # paying swap or 0 swap — all good
 
         # Cooldown gate
         last_alert = _negative_swap_alert_cooldowns.get(acct_id, 0)
         if now - last_alert < _NEGATIVE_SWAP_ALERT_COOLDOWN_SEC:
             continue
 
-        grp = (manual_accounts.get(acct_id, {}).get("group_label") or
+        grp = (man_snap.get(acct_id, {}).get("group_label") or
                info.get("group_label", ""))
+        acct_disp = f"{label} ({acct_id})" if label != acct_id else acct_id
+        cur_code, _ = _detect_denomination(acct_id, info)
+        cur_sym = _CURRENCY_SYMBOLS.get(cur_code, "$")
+        total_swap_str = f"{cur_sym}{total_swap:,.2f}" if total_swap is not None else "N/A"
 
-        subject = f"⚠️ Negative Swap Alert: {acct_id}"
-        body = (f"Negative Swap Alert — Non-Swapfree Account\n"
-                f"Account: {acct_id}\n"
+        detail_plain = []
+        detail_tg = []
+        if neg_instruments:
+            neg_str = ", ".join(f"{s}: {cur_sym}{v:,.2f}" for s, v in sorted(neg_instruments.items()))
+            detail_plain.append(f"Instruments Charging Swap: {neg_str}")
+            detail_tg.append(f"Instruments Charging: <code>{neg_str}</code>")
+        if ticket_charges:
+            tc_items = [
+                f"#{tk}{f' ({sym})' if sym else ''}: {cur_sym}{d_s:+,.2f} ({prev_s:,.2f} → {curr_s:,.2f})"
+                for tk, prev_s, curr_s, d_s, sym in ticket_charges[:5]
+            ]
+            if len(ticket_charges) > 5:
+                tc_items.append(f"+{len(ticket_charges) - 5} more")
+            tc_str = "; ".join(tc_items)
+            detail_plain.append(f"New Swap Charge(s): {tc_str}")
+            detail_tg.append(f"New Charge(s): <code>{tc_str}</code>")
+        elif netting_charge_delta < -0.005:
+            detail_plain.append(f"New Swap Charge: {cur_sym}{netting_charge_delta:+,.2f}")
+            detail_tg.append(f"New Swap Charge: <b>{cur_sym}{netting_charge_delta:+,.2f}</b>")
+
+        extra_plain = ("\n" + "\n".join(detail_plain)) if detail_plain else ""
+        extra_tg = ("\n" + "\n".join(detail_tg)) if detail_tg else ""
+
+        if is_swapfree:
+            subject = f"🚨 Swap Charged on Swap-Free Account: {label}"
+            header_plain = "Swap Charged Alert — SWAP-FREE Account"
+            header_tg = "🚨 <b>Swap Charged Alert (SWAP-FREE)</b>"
+            note_plain = ("This account is marked SWAP-FREE, yet swap is being charged! "
+                          "Verify broker swap-free status immediately.")
+            note_tg = "<i>SWAP-FREE account is being charged swap! Verify broker status immediately.</i>"
+        else:
+            subject = f"⚠️ Swap Charged (Negative Swap) Alert: {label}"
+            header_plain = "Swap Charged Alert — Negative Swap"
+            header_tg = "⚠️ <b>Swap Charged Alert (Negative Swap)</b>"
+            note_plain = ("Swap is being charged (negative) rather than paid on this account. "
+                          "Verify swap rates and review broker statements.")
+            note_tg = "<i>Account is being charged swap (negative) rather than paid.</i>"
+
+        body = (f"{header_plain}\n"
+                f"Account: {acct_disp}\n"
                 f"Group: {grp}\n"
+                f"Swap-Free: {'YES' if is_swapfree else 'No'}\n"
                 f"Open Positions: {counted}\n"
-                f"Total Swap: ${total_swap:,.2f}\n\n"
-                f"This account has a net negative swap on its open positions. "
-                f"Verify that the correct swap rate is applied and review broker statements.")
+                f"Total Swap: {total_swap_str}"
+                f"{extra_plain}\n\n"
+                f"{note_plain}")
 
-        tg_msg = (f"<b>⚠️ Negative Swap Alert</b>\n"
-                  f"Account: <code>{acct_id}</code>\n"
+        tg_msg = (f"{header_tg}\n"
+                  f"Account: <code>{acct_disp}</code>\n"
                   f"Group: {grp}\n"
+                  f"Swap-Free: <b>{'YES' if is_swapfree else 'No'}</b>\n"
                   f"Open Positions: <b>{counted}</b>\n"
-                  f"Total Swap: <b>${total_swap:,.2f}</b>\n"
-                  f"<i>Net negative swap detected on a non-swapfree account.</i>")
+                  f"Total Swap: <b>{total_swap_str}</b>"
+                  f"{extra_tg}\n"
+                  f"{note_tg}")
 
         _negative_swap_alert_cooldowns[acct_id] = now
-        _send_email(subject, body, account_id=acct_id)
-        _send_telegram(tg_msg, account_id=acct_id)
-        app.logger.warning(
-            "[SWAP-NEG-ALERT] Dispatched for %s — total swap=%.2f over %d positions",
-            acct_id, total_swap, counted
+
+        def _dispatch(subj=subject, b=body, tm=tg_msg, aid=acct_id):
+            _send_email(subj, b, account_id=aid)
+            _send_telegram(tm, account_id=aid)
+
+        threading.Thread(target=_dispatch, daemon=True, name=f"NegSwapAlert-{acct_id}").start()
+        _log_event(
+            None, acct_id, "negative_swap_alert",
+            f"swapfree={is_swapfree}, total_swap={total_swap_str}, positions={counted}"
         )
+        app.logger.warning(
+            "[SWAP-NEG-ALERT] Dispatched for %s (swapfree=%s) — total_swap=%s, neg_inst=%s, ticket_charges=%d, netting_delta=%.2f",
+            acct_id, is_swapfree, total_swap_str, neg_instruments, len(ticket_charges), netting_charge_delta
+        )
+
+
+def _negative_swap_monitor_loop():
+    """Background thread: periodically check all connected accounts for swap charges."""
+    try:
+        _wait_for_initial_connect(timeout=600)
+    except Exception:
+        pass
+    time.sleep(15)
+    while True:
+        try:
+            if not _is_startup_connecting():
+                _check_negative_swap_alerts()
+        except Exception as e:
+            app.logger.error("[SWAP-NEG-ALERT] Monitor loop error: %s", e, exc_info=True)
+        time.sleep(_NEGATIVE_SWAP_CHECK_INTERVAL_SEC)
+
+threading.Thread(target=_negative_swap_monitor_loop, daemon=True, name="NegativeSwapMonitor").start()
 
 
 
@@ -8589,6 +8811,11 @@ def _check_fee_alerts():
     try:
         now_ts = time.time()
         for account, info in list(ea_account_info.items()):
+            # Disconnected / offline accounts: balance and positions are unknown!
+            # Do NOT treat disconnect-related balance drops to 0.00 as fees or withdrawals.
+            if not _is_account_connected(account):
+                continue
+
             new_bal = info.get("balance")
             if new_bal is None:
                 continue
@@ -9604,6 +9831,29 @@ def _run_hedge_monitor_all():
             if _ghost_changed:
                 _save_sessions()
 
+            # ── DISCONNECTED ACCOUNT GUARD ──
+            # If any side in the session is disconnected, positions are UNKNOWN!
+            # The dashboard must NEVER consider 0 positions as 0 positions,
+            # must NEVER trigger rebalancing, and MUST immediately cancel any
+            # pending rollback that was queued against this session due to imbalance.
+            _disconnected_sides = [a for a in sides if not _is_account_connected(a)]
+            if _disconnected_sides:
+                if any(session.get("rollback_needed", {}).get(a, 0) > 0 for a in sides) or session.get("rollback_tickets"):
+                    app.logger.warning(
+                        "[HEDGE-DISCONNECT-GUARD] sid=%s has disconnected side(s) %s! "
+                        "Positions are unknown — cancelling queued rollback to prevent false liquidation.",
+                        sid[:8], _disconnected_sides
+                    )
+                    session["rollback_needed"] = {}
+                    session["rollback_tickets"] = {}
+                    session.pop("rollback_reason", None)
+                    session.pop("rollback_start_ts", None)
+                    session.pop("imbalance_rebal_ts", None)
+                    session.pop("_imbalance_first_seen_ts", None)
+                    session.pop("rollback_user_rejected", None)
+                    _save_sessions()
+                continue
+
             # Skip if there are pending rollback closes for ANY side
             if any(session.get("rollback_needed", {}).get(a, 0) > 0 for a in sides):
                 continue
@@ -9667,7 +9917,11 @@ def _run_hedge_monitor_all():
                                         _save_sessions()
 
                         def _broker_confirmed_open(acc):
+                            if not _is_account_connected(acc):
+                                return None  # Account disconnected — positions unknown
                             info = ea_account_info.get(acc, {})
+                            if info.get("positions_unknown") is True:
+                                return None  # Positions explicitly unknown
                             if (now_ts - info.get("last_update", 0)) > 30:
                                 return None  # Stale broker data — skip
                             if info.get("netting_mode"):
@@ -9955,6 +10209,10 @@ def _run_hedge_monitor_all():
                             session.pop("imbalance_rebal_ts", None)
 
             # ── Check each account using ea_account_info ──
+            # KEY GUARD 0: If any side in the session is disconnected, positions are unknown — skip!
+            if any(not _is_account_connected(a) for a in sides):
+                continue
+
             # KEY GUARD: if any paired account already has rollbacks queued
             # (from the structural imbalance path above, or a previous cycle),
             # skip ALL per-account missing-ticket detection for this session.
@@ -9966,15 +10224,19 @@ def _run_hedge_monitor_all():
                 continue
 
             for account in sides:
+                if not _is_account_connected(account):
+                    continue
                 # Get open tickets from ea_account_info (populated by EA poll, MT Direct, FIX)
                 info = ea_account_info.get(account, {})
+                if info.get("positions_unknown") is True:
+                    continue
 
                 ea_open_tickets_list = info.get("open_tickets")
 
                 # If no data available for this account, skip
                 if ea_open_tickets_list is None:
-                    # If EA reports positions=0 explicitly, treat as empty set
-                    if info.get("positions") == 0:
+                    # If EA reports positions=0 explicitly, treat as empty set ONLY IF connected
+                    if info.get("positions") == 0 and _is_account_connected(account):
                         ea_open_tickets = set()
                     else:
                         continue
@@ -10851,8 +11113,17 @@ def _get_net_open(session, account, ea_info=None):
     if ea_info:
         info = ea_info.get(account, {})
         if info.get("netting_mode", False):
-            # For netting mode, trust the broker's absolute lot size
             side_info = session.get("sides", {}).get(account, {})
+            # If account is disconnected or positions unknown, do NOT assume actual_lots = 0.0 and do NOT corrupt closed_lots!
+            if not _is_account_connected(account) or info.get("positions_unknown") or info.get("connected") is False:
+                fl = sum(float(f.get("lots") or f.get("lot_size") or session.get("lot_size", 0.01)) for f in session.get("fills", []) if f.get("account") == account)
+                cl = session.get("closed_lots", {}).get(account, 0.0)
+                net_lots = max(0.0, fl - cl)
+                ls = side_info.get("lot_size") or session.get("lot_size", 0.01)
+                if not ls or ls <= 0: ls = 0.01
+                return int(round(net_lots / ls))
+
+            # For netting mode, trust the broker's absolute lot size
             pair = side_info.get("pair") or session.get("pair", "")
             sess_action_side = session.get("action", "buy")
             
@@ -11068,6 +11339,105 @@ def _check_and_apply_pending_pause(session, session_id=None):
     return False
 
 
+def _fill_age_sort_key(f):
+    """
+    Chronological sort key for a fill dictionary (oldest first).
+    Prioritizes open_epoch / ts_epoch, then parsed ts string, then ticket number as tiebreaker.
+    """
+    ep = f.get("open_epoch") or f.get("ts_epoch") or 0
+    if not ep:
+        ts_str = f.get("open_time") or f.get("ts") or f.get("time") or ""
+        if ts_str:
+            try:
+                ep = _parse_broker_timestamp(ts_str) or 0
+            except Exception:
+                ep = 0
+    try:
+        ep = float(ep or 0)
+    except (ValueError, TypeError):
+        ep = 0.0
+
+    tk = f.get("ticket", 0)
+    try:
+        tk_num = int(tk)
+    except (ValueError, TypeError):
+        import re
+        m = re.match(r'^(\d+)', str(tk or ""))
+        tk_num = int(m.group(1)) if m else 0
+
+    return (ep, tk_num)
+
+
+def _sort_session_fills_for_close(session):
+    """
+    Sort session fills so that open positions close oldest-first.
+    Separates already-closed fills from open fills, sorts open fills for each
+    side by open timestamp/epoch ascending (oldest first), and interleaves
+    the sides to maintain hedge pair alignment.
+    """
+    fills = session.get("fills", [])
+    if not fills:
+        return
+
+    close_fills = session.get("close_fills", [])
+    closed_tickets = {
+        (cf.get("account"), _normalize_ticket(cf.get("ticket")))
+        for cf in close_fills if cf.get("ticket") is not None
+    }
+    dismissed_tickets = set(str(t) for t in session.get("dismissed_tickets", []))
+
+    sides = session.get("sides", {})
+    if not sides:
+        closed_f = [f for f in fills if (f.get("account"), _normalize_ticket(f.get("ticket"))) in closed_tickets or str(f.get("ticket")) in dismissed_tickets]
+        open_f = [f for f in fills if (f.get("account"), _normalize_ticket(f.get("ticket"))) not in closed_tickets and str(f.get("ticket")) not in dismissed_tickets]
+        open_f.sort(key=_fill_age_sort_key)
+        session["fills"] = closed_f + open_f
+        return
+
+    ordered_accs = sorted(sides.keys(), key=lambda a: sides[a].get("side_number", 1))
+
+    closed_by_acc = {acc: [] for acc in ordered_accs}
+    open_by_acc = {acc: [] for acc in ordered_accs}
+    other_fills = []
+
+    for f in fills:
+        acc = f.get("account")
+        tk_norm = _normalize_ticket(f.get("ticket"))
+        is_closed = (acc, tk_norm) in closed_tickets or str(f.get("ticket")) in dismissed_tickets
+        if acc in ordered_accs:
+            if is_closed:
+                closed_by_acc[acc].append(f)
+            else:
+                open_by_acc[acc].append(f)
+        else:
+            other_fills.append(f)
+
+    # Sort open fills for each account oldest first
+    for acc in ordered_accs:
+        open_by_acc[acc].sort(key=_fill_age_sort_key)
+
+    # Interleave open fills across sides to preserve hedge pair alignment
+    max_open = max((len(open_by_acc[acc]) for acc in ordered_accs), default=0)
+    interleaved_open = []
+    for i in range(max_open):
+        for acc in ordered_accs:
+            if i < len(open_by_acc[acc]):
+                fill_item = open_by_acc[acc][i]
+                fill_item["pair_index"] = i
+                interleaved_open.append(fill_item)
+
+    # Interleave closed fills to keep earlier pairs intact
+    max_closed = max((len(closed_by_acc[acc]) for acc in ordered_accs), default=0)
+    interleaved_closed = []
+    for i in range(max_closed):
+        for acc in ordered_accs:
+            if i < len(closed_by_acc[acc]):
+                interleaved_closed.append(closed_by_acc[acc][i])
+
+    session["fills"] = interleaved_closed + interleaved_open + other_fills
+    print(f"[CLOSE-MODE] Reordered session {session.get('id', '')[:8]} fills: {len(interleaved_open)} open positions sorted oldest first")
+
+
 def _apply_session_mode(s, session_id, mode, old_mode=None, data=None):
     """
     Apply a mode change to a session, executing all required state resets and initializations.
@@ -11102,11 +11472,19 @@ def _apply_session_mode(s, session_id, mode, old_mode=None, data=None):
         if "close_count" in data:
             val = data["close_count"]
             s["close_count"] = int(val) if (val is not None and val != "") else None
-        elif s.get("close_count") is not None:
-            pass
         else:
-            s["close_count"] = None
+            # Switching into close mode without an explicit close_count in request:
+            # Check if any existing close_count was already fulfilled in a prior run, or is lower than total_positions
+            start_c = s.get("close_start_closed", {})
+            sides = s.get("sides", {})
+            prior_done = all(
+                (s.get("closed", {}).get(acc, 0) - start_c.get(acc, 0)) >= s["close_count"]
+                for acc in sides
+            ) if sides and start_c and s.get("close_count") else False
+            if prior_done or (s.get("total_positions") and s.get("close_count") and s["close_count"] < s["total_positions"]):
+                s["close_count"] = None
         s["close_start_closed"] = {acc: s.get("closed", {}).get(acc, 0) for acc in s.get("sides", {})}
+        _sort_session_fills_for_close(s)
     elif mode.startswith("cycle_lm_"):
         # CYCLE-LIMIT-MARKET init — shares cycle_limit_* session fields for the close phase
         target_side_num = 1 if mode == "cycle_lm_acc1" else 2
@@ -13413,6 +13791,8 @@ def _check_session_completion(session):
         # The user can manually reset via the Reset Cycle button if needed.
         session["action"] = "monitor"
         session["status"] = "active"
+        session["close_count"] = None
+        session.pop("close_start_closed", None)
         session["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _log_event(session["id"], None, "close_complete",
                    "All close targets met — switched to monitor/active, fills preserved")
@@ -13580,6 +13960,7 @@ def update_session(session_id):
                 return jsonify({"error": "Can only edit structural fields on draft or paused sessions. Hot fields (diff, spread, timing) can be changed anytime."}), 400
 
             old_mode = s.get("action", "monitor")
+            old_total_positions = s.get("total_positions")
             # Update allowed fields
             for field in (*hot_fields, *structural_fields):
                 if field in data:
@@ -13588,6 +13969,8 @@ def update_session(session_id):
             new_mode = s.get("action", "monitor")
             if _is_limit_mode(old_mode) and old_mode != new_mode:
                 _clear_limit_tps_for_session(session_id, s)
+            if new_mode == "close":
+                _sort_session_fills_for_close(s)
 
             # Re-type numeric fields
             s["lot_size"] = float(s["lot_size"])
@@ -13615,8 +13998,14 @@ def update_session(session_id):
                         s["close_count"] = int(val)
                     except (ValueError, TypeError):
                         s["close_count"] = None
+                # If total_positions was edited (e.g. changed or increased),
+                # do not retain a stale close_count that matches the old total_positions or is lower
+                if old_total_positions is not None and s["total_positions"] != old_total_positions:
+                    if s.get("close_count") == old_total_positions or (s.get("close_count") is not None and s.get("close_count") < s["total_positions"]):
+                        s["close_count"] = None
                 if s.get("action") == "close":
                     s["close_start_closed"] = {acc: s.get("closed", {}).get(acc, 0) for acc in s.get("sides", {})}
+                    _sort_session_fills_for_close(s)
             if s.get("max_ticks_per_5s") is not None:
                 s["max_ticks_per_5s"] = int(s["max_ticks_per_5s"])
             if s.get("max_price_jump") is not None:
@@ -13898,6 +14287,9 @@ def set_session_mode(session_id):
                 _save_sessions()
                 _log_event(session_id, None, "mode_change_cancelled",
                            f"Deferred mode change cancelled, continuing in {old_mode}")
+            if mode == "close":
+                _sort_session_fills_for_close(s)
+                _save_sessions()
             return jsonify(s)
 
         # If switching away from a cycle mode while in mid-cycle, DEFER the switch
@@ -14402,58 +14794,52 @@ def poll_command():
             }
 
             if action_for_cmd == "close":
+                acct_fills = [f for f in session.get("fills", []) if f.get("account") == account]
+                acct_closed_tickets = set(
+                    _normalize_ticket(cf["ticket"])
+                    for cf in session.get("close_fills", [])
+                    if cf.get("account") == account
+                )
+                pending_rb = set(
+                    _normalize_ticket(t)
+                    for t in session.get("rollback_tickets", {}).get(account, [])
+                )
+                unclosed_fills = [
+                    af for af in acct_fills
+                    if _normalize_ticket(af.get("ticket", 0)) not in acct_closed_tickets
+                    and _normalize_ticket(af.get("ticket", 0)) not in pending_rb
+                ]
+                unclosed_fills.sort(key=_fill_age_sort_key)
+
                 match_mode = session.get("match_mode", "ticket")
                 if match_mode == "lots":
-                    # Lot-based close: determine the lots to close for this command
+                    # Lot-based close: determine the lots to close for this command (oldest first)
                     filled_lots = session.get("filled_lots", {}).get(account, 0)
                     closed_lots = session.get("closed_lots", {}).get(account, 0.0)
                     remaining_lots = round(filled_lots - closed_lots, 4)
-                    if remaining_lots <= 0.001:
-                        pass  # shouldn't reach here due to gating, but safety
-                    else:
-                        # Find the next unclosed fill for this account (FIFO)
-                        acct_fills = [f for f in session.get("fills", []) if f.get("account") == account]
-                        already_closed_count = session["closed"].get(account, 0)
-                        if already_closed_count < len(acct_fills):
-                            next_fill = acct_fills[already_closed_count]
-                            fill_lots = next_fill.get("lots", side_lots)
-                            # Partial close: only close what's needed
-                            close_lots_for_cmd = round(min(fill_lots, remaining_lots), 4)
-                            cmd["lots"] = close_lots_for_cmd
-                            cmd["close_ticket"] = next_fill.get("ticket", 0)
-                        cmd["close_count"] = 1  # always close one ticket at a time
-                        cmd["already_closed"] = already_closed_count
+                    already_closed_count = session["closed"].get(account, 0)
+                    if remaining_lots > 0.001 and unclosed_fills:
+                        next_fill = unclosed_fills[0]
+                        fill_lots = next_fill.get("lots", side_lots)
+                        # Partial close: only close what's needed
+                        close_lots_for_cmd = round(min(fill_lots, remaining_lots), 4)
+                        cmd["lots"] = close_lots_for_cmd
+                        cmd["close_ticket"] = next_fill.get("ticket", 0)
+                    cmd["close_count"] = 1  # always close one ticket at a time
+                    cmd["already_closed"] = already_closed_count
                 else:
-                    # Ticket-by-ticket (original logic)
+                    # Ticket-by-ticket: close the oldest unclosed position first
                     acct_filled = session["filled"].get(account, 0)
                     close_cap = session.get("close_count")
                     effective_close = min(close_cap, acct_filled) if close_cap is not None else acct_filled
                     cmd["close_count"] = effective_close
                     cmd["already_closed"] = session["closed"].get(account, 0)
 
-                    # Include ticket number for the NEXT position to close.
-                    # Do NOT use closed count as a fill-list index — imbalance
-                    # rebalance increments closed on only one side, which desyncs
-                    # the index-based pairing and causes cascade closes.
-                    # Instead, find the first fill whose ticket is NOT in close_fills.
-                    acct_fills = [f for f in session.get("fills", []) if f.get("account") == account]
-                    acct_closed_tickets = set(
-                        _normalize_ticket(cf["ticket"])
-                        for cf in session.get("close_fills", [])
-                        if cf.get("account") == account
-                    )
-                    # Also exclude tickets pending in rollback_tickets
-                    pending_rb = set(
-                        _normalize_ticket(t)
-                        for t in session.get("rollback_tickets", {}).get(account, [])
-                    )
-                    for af in acct_fills:
-                        t = _normalize_ticket(af.get("ticket", 0))
-                        if t not in acct_closed_tickets and t not in pending_rb:
-                            cmd["close_ticket"] = t
-                            if af.get("lots"):
-                                cmd["lots"] = af["lots"]
-                            break
+                    if unclosed_fills:
+                        oldest_fill = unclosed_fills[0]
+                        cmd["close_ticket"] = _normalize_ticket(oldest_fill.get("ticket", 0))
+                        if oldest_fill.get("lots"):
+                            cmd["lots"] = oldest_fill["lots"]
 
             print(f"[CMD-TRACE] NORMAL to acct={account}: {cmd}")
             # Mark command as in-flight to prevent duplicate sends
@@ -20450,9 +20836,9 @@ body.popout-strategy .cycle-reminder-banner,
       <div style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;">
         <label style="display:flex;align-items:center;gap:8px;font-size:0.85rem;cursor:pointer;margin-bottom:6px;">
           <input type="checkbox" id="setSwapNegativeAlertEnabled" onchange="saveSwapAlertSetting('swap_negative_alert_enabled', this.checked)">
-          <span>Enable negative swap alerts for non-swapfree accounts</span>
+          <span>Enable negative swap (swap charged) alerts for all accounts</span>
         </label>
-        <p style="font-size:0.78rem;color:var(--text2);margin:0 0 8px 24px;">Alerts when a non-swapfree account has a net negative total swap on its open positions (1-hour cooldown per account).</p>
+        <p style="font-size:0.78rem;color:var(--text2);margin:0 0 8px 24px;">Alerts when any account (including swap-free accounts) is being charged swap rather than paying swap (1-hour cooldown per account).</p>
         <div style="margin-left:24px;">
           <button class="btn btn-sm btn-secondary" onclick="testNegativeSwapAlert()" style="font-size:0.75rem;padding:3px 10px;">🧪 Test Negative Swap Alert</button>
         </div>
@@ -22484,6 +22870,7 @@ function toggleAcctCol(colIdx, visible) {
   }
   localStorage.setItem('acctHiddenCols', JSON.stringify(hiddenAcctCols));
   applyAcctColVisibility();
+  _applyAcctColWidths();
 }
 function applyAcctColVisibility() {
   // Use injected CSS to hide nth-child columns (works on dynamically rendered rows)
@@ -22650,6 +23037,7 @@ function autofitAcctCols() {
   });
 
   // Persist autofit result so the drag resizer restores these widths
+  if (nameEntry) savedWidths._minNameW = minNameW;
   localStorage.setItem('acctColWidths', JSON.stringify(savedWidths));
 
   table.style.tableLayout = 'fixed';
@@ -22673,6 +23061,42 @@ function _saveAcctColWidths() {
   localStorage.setItem(ACCT_COL_WIDTHS_KEY, JSON.stringify(saved));
 }
 
+const ACCT_COL_FALLBACK_MIN = {
+  '-1': 28, '0': 100, '1': 86, '2': 50, '20': 85,
+  '21': 55, '22': 126, '23': 126, '24': 32, '25': 125
+};
+const ACCT_COL_MAX = { '2': 60 };
+
+function _measureMissingAcctColWidths(table, ths, missingItems) {
+  const dataRows = Array.from(table.querySelectorAll('tbody tr')).filter(r => r.cells.length === ths.length);
+  const isRendered = table.getBoundingClientRect().width > 0;
+  const measured = {};
+
+  if (isRendered) {
+    table.style.tableLayout = 'auto';
+    table.style.width = 'min-content';
+    table.style.minWidth = '0';
+    missingItems.forEach(({ th }) => {
+      th.style.width = ''; th.style.minWidth = ''; th.style.maxWidth = '';
+    });
+    missingItems.forEach(({ th, idx, acol }) => {
+      let w = th.getBoundingClientRect().width;
+      dataRows.forEach(row => {
+        const cw = row.cells[idx].getBoundingClientRect().width;
+        if (cw > w) w = cw;
+      });
+      w = Math.max(Math.ceil(w) + 6, ACCT_COL_FALLBACK_MIN[acol] || 48);
+      if (ACCT_COL_MAX[acol]) w = Math.min(w, ACCT_COL_MAX[acol]);
+      measured[acol] = w;
+    });
+  } else {
+    missingItems.forEach(({ acol }) => {
+      measured[acol] = ACCT_COL_FALLBACK_MIN[acol] || 60;
+    });
+  }
+  return { measured, canPersist: isRendered && dataRows.length > 0 };
+}
+
 function _applyAcctColWidths() {
   const table = document.getElementById('accountsTable');
   if (!table) return;
@@ -22681,33 +23105,59 @@ function _applyAcctColWidths() {
 
   let totalW = 0;
   let anyApplied = false;
-  let hasUnsaved = false;  // track if any visible col has no saved width
+  let hasFlexName = false;
+  const missingItems = [];
+  const ths = Array.from(table.querySelectorAll('thead th'));
 
-  table.querySelectorAll('thead th[data-acol]').forEach(th => {
+  ths.forEach((th, idx) => {
     const acol = th.getAttribute('data-acol');
+    if (acol === null) return;
     // Skip hidden columns — they don't contribute to visible table width
     if (hiddenAcctCols && hiddenAcctCols.includes(acol)) return;
     if (getComputedStyle(th).display === 'none') return;
 
-    if (saved[acol] != null) {
+    if (acol === '0' && !(saved['0'] > 0) && saved._minNameW > 0) {
+      const minW = saved._minNameW;
+      th.style.width = ''; th.style.minWidth = minW + 'px'; th.style.maxWidth = '';
+      totalW += minW;
+      hasFlexName = true;
+    } else if (saved[acol] > 0) {
       const w = saved[acol];
       th.style.width = w + 'px'; th.style.minWidth = w + 'px'; th.style.maxWidth = w + 'px';
       totalW += w;
       anyApplied = true;
     } else {
-      // This column has no saved width — clear any stale inline style and mark flexible
-      th.style.width = ''; th.style.minWidth = ''; th.style.maxWidth = '';
-      hasUnsaved = true;
+      missingItems.push({ th, idx, acol });
     }
   });
 
-  if (anyApplied) {
+  if (missingItems.length > 0) {
+    const { measured, canPersist } = _measureMissingAcctColWidths(table, ths, missingItems);
+    missingItems.forEach(({ th, acol }) => {
+      const w = measured[acol];
+      if (acol === '0') {
+        th.style.width = ''; th.style.minWidth = w + 'px'; th.style.maxWidth = '';
+        totalW += w;
+        hasFlexName = true;
+        if (canPersist) saved._minNameW = w;
+      } else {
+        th.style.width = w + 'px'; th.style.minWidth = w + 'px'; th.style.maxWidth = w + 'px';
+        totalW += w;
+        anyApplied = true;
+        if (canPersist) saved[acol] = w;
+      }
+    });
+    if (canPersist) {
+      localStorage.setItem(ACCT_COL_WIDTHS_KEY, JSON.stringify(saved));
+    }
+  }
+
+  if (anyApplied || hasFlexName) {
     table.style.tableLayout = 'fixed';
-    if (hasUnsaved) {
-      // Some cols are unsized — use 100% so the browser distributes leftover space naturally.
-      // Don't set a pixel total-width or the unsaved cols will sponge-expand on every tick.
+    if (hasFlexName) {
+      // Name column flexes to fill extra container width while minWidth protects all columns
       table.style.width = '100%';
-      table.style.minWidth = totalW + 'px';
+      table.style.minWidth = Math.max(100, totalW) + 'px';
     } else {
       table.style.width = Math.max(100, totalW) + 'px';
       table.style.minWidth = '0';
@@ -24739,7 +25189,8 @@ function editSession(id) {
   document.getElementById('eComment').value = s.comment || '';
   document.getElementById('eDiffToOpen').value = s.diff_to_open != null ? s.diff_to_open : 0;
   document.getElementById('eDiffToClose').value = s.diff_to_close != null ? s.diff_to_close : 0;
-  document.getElementById('eCloseCount').value = (s.close_count != null && s.close_count !== '') ? s.close_count : '';
+  const isCloseCountStale = (s.close_count != null && s.total_positions != null && s.close_count < s.total_positions);
+  document.getElementById('eCloseCount').value = (s.close_count != null && s.close_count !== '' && !isCloseCountStale) ? s.close_count : '';
   document.getElementById('eMaxAccumLots').value = s.max_accum_lots != null ? s.max_accum_lots : 0;
   document.getElementById('eMaxAccumDeals').value = s.max_accum_deals != null ? s.max_accum_deals : 0;
 
@@ -24773,16 +25224,23 @@ function editSession(id) {
 
 async function saveEdit() {
   const id = document.getElementById('editSessionId').value;
+  const totalPos = parseInt(document.getElementById('eTotalPositions').value);
+  const origS = (typeof sessions_cache !== 'undefined') ? sessions_cache.find(x => x.id === id) : null;
+  const origTotalPos = origS ? origS.total_positions : null;
+  let closeLimitVal = document.getElementById('eCloseCount').value === '' ? null : parseInt(document.getElementById('eCloseCount').value);
+  if (origTotalPos != null && totalPos !== origTotalPos && closeLimitVal != null && closeLimitVal <= origTotalPos) {
+    closeLimitVal = null;
+  }
   const payload = {
     pair: document.getElementById('ePair').value,
     lot_size: parseFloat(document.getElementById('eLotSize').value),
-    total_positions: parseInt(document.getElementById('eTotalPositions').value),
+    total_positions: totalPos,
     max_spread_points: parseInt(document.getElementById('eMaxSpread').value),
     max_errors: parseInt(document.getElementById('eMaxErrors').value) || 0,
     trade_pause: parseFloat(document.getElementById('eTradePause').value) || 0,
     diff_to_open: document.getElementById('eDiffToOpen').value === '' ? null : parseInt(document.getElementById('eDiffToOpen').value),
     diff_to_close: document.getElementById('eDiffToClose').value === '' ? null : parseInt(document.getElementById('eDiffToClose').value),
-    close_count: document.getElementById('eCloseCount').value === '' ? null : parseInt(document.getElementById('eCloseCount').value),
+    close_count: closeLimitVal,
     max_accum_lots: parseFloat(document.getElementById('eMaxAccumLots').value) || 0,
     max_accum_deals: parseInt(document.getElementById('eMaxAccumDeals').value) || 0,
 
@@ -27269,7 +27727,7 @@ function renderAccounts(heartbeats, manualAccounts, fixAccounts, mtDirectAccount
       const displayName = info.label || id;
       if (nameFilter && !id.toLowerCase().includes(nameFilter) && !displayName.toLowerCase().includes(nameFilter)) return;
       shownAccounts.add(id);
-      const isConn = info.connected;
+      const isConn = !!info.connected;
       const mtColor = isConn ? 'var(--green)' : 'var(--red)';
       const typeLabel = (info.type === 'mt5_direct' || info.type === 'mt5') ? 'MT5' : 'MT4';
       const connText = `${typeLabel}${info.last_error ? ' - ' + info.last_error : ''}`.replace(/"/g, '&quot;');
@@ -27277,8 +27735,8 @@ function renderAccounts(heartbeats, manualAccounts, fixAccounts, mtDirectAccount
       const mtAction = isConn ? `disconnectMTDirect('${id}')` : `connectMTDirect('${id}')`;
       const connDot = `<span onclick="${mtAction}" style="cursor:pointer;" title="Click to ${isConn?'Disconnect':'Connect'}"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${mtColor};box-shadow:0 0 6px ${mtColor};margin-right:6px;"></span>${typeLabel}</span>${errTip}`;
       const eaInfo = heartbeats ? heartbeats[id] : null;
-      const rawBal = info.balance != null ? info.balance : (eaInfo && eaInfo.balance != null ? eaInfo.balance : null);
-      const rawEq = info.equity != null ? info.equity : (eaInfo && eaInfo.equity != null ? eaInfo.equity : null);
+      const rawBal = isConn ? (info.balance != null ? info.balance : (eaInfo && eaInfo.balance != null ? eaInfo.balance : null)) : null;
+      const rawEq = isConn ? (info.equity != null ? info.equity : (eaInfo && eaInfo.equity != null ? eaInfo.equity : null)) : null;
       const bal = rawBal != null ? parseFloat(rawBal).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
       const eq = rawEq != null ? parseFloat(rawEq).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
       const lev = info.leverage ? ('1:' + info.leverage) : '-';
@@ -27287,15 +27745,15 @@ function renderAccounts(heartbeats, manualAccounts, fixAccounts, mtDirectAccount
       const muMt = muMtVal != null ? (muMtVal * 100).toFixed(1) + '%' : '-';
       const mlMt = (rawMarginMt > 0 && rawEq > 0) ? ((rawEq / rawMarginMt) * 100).toFixed(1) + '%' : '-';
       const fmMt = rawMarginMt != null ? (rawEq - rawMarginMt) : 0;
-      const notionalMt = info.total_lots != null ? Math.abs(parseFloat(info.total_lots)) * 100000 : 0;
+      const notionalMt = (isConn && info.total_lots != null) ? Math.abs(parseFloat(info.total_lots)) * 100000 : 0;
       const normNopEqMt = notionalMt > 0 ? (rawEq > 0 ? (notionalMt / rawEq).toFixed(0) + 'x' : 'MAX') : '-';
       const normMuMt = notionalMt > 0 ? (fmMt > 0 ? (notionalMt / fmMt).toFixed(0) + 'x' : 'MAX') : '-';
-      const pnlMt = info.total_pnl != null ? parseFloat(info.total_pnl).toFixed(2) : '-';
-      const pnlMtStyle = info.total_pnl != null ? (info.total_pnl >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
-      const swapMt = info.total_swap != null ? parseFloat(info.total_swap).toFixed(2) : '-';
-      const posMt = info.positions != null ? info.positions : '-';
-      const lotsMt = info.total_lots != null ? info.total_lots : '-';
-      const lotsMtStyle = info.total_lots != null ? (info.total_lots >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
+      const pnlMt = (isConn && info.total_pnl != null) ? parseFloat(info.total_pnl).toFixed(2) : '-';
+      const pnlMtStyle = (isConn && info.total_pnl != null) ? (info.total_pnl >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
+      const swapMt = (isConn && info.total_swap != null) ? parseFloat(info.total_swap).toFixed(2) : '-';
+      const posMt = (isConn && info.positions != null) ? info.positions : '-';
+      const lotsMt = (isConn && info.total_lots != null) ? info.total_lots : '-';
+      const lotsMtStyle = (isConn && info.total_lots != null) ? (info.total_lots >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
 
       const distMt = fundDists[id] || {};
       const optEqMt = distMt.optimal_equity != null ? distMt.optimal_equity.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
@@ -27794,22 +28252,22 @@ function _renderGroupedAccounts(tbody, heartbeats, manualAccounts, fixAccounts, 
 
       // Balance
       const rb = info.balance != null ? parseFloat(info.balance) : (hb.balance != null ? parseFloat(hb.balance) : NaN);
-      if (!isNaN(rb)) { sumBal += rb; hasBal = true; }
+      if (!isNaN(rb) && isConnected) { sumBal += rb; hasBal = true; }
       // Equity
       const re = info.equity != null ? parseFloat(info.equity) : (hb.equity != null ? parseFloat(hb.equity) : NaN);
-      if (!isNaN(re)) { sumEq += re; hasEq = true; }
+      if (!isNaN(re) && isConnected) { sumEq += re; hasEq = true; }
       // PnL
       const rp = info.total_pnl != null ? parseFloat(info.total_pnl) : (hb.total_pnl != null ? parseFloat(hb.total_pnl) : NaN);
-      if (!isNaN(rp)) { sumPnl += rp; hasPnl = true; }
+      if (!isNaN(rp) && isConnected) { sumPnl += rp; hasPnl = true; }
       // Positions
       const rpos = info.positions != null ? parseInt(info.positions) : (hb.positions != null ? parseInt(hb.positions) : NaN);
-      if (!isNaN(rpos)) { sumPos += rpos; hasPos = true; }
+      if (!isNaN(rpos) && isConnected) { sumPos += rpos; hasPos = true; }
       // Lots
       const rl = info.total_lots != null ? parseFloat(info.total_lots) : (hb.total_lots != null ? parseFloat(hb.total_lots) : NaN);
-      if (!isNaN(rl)) { sumLots += rl; hasLots = true; if (rl >= 0) sumPosLots += rl; else sumNegLots += rl; }
+      if (!isNaN(rl) && isConnected) { sumLots += rl; hasLots = true; if (rl >= 0) sumPosLots += rl; else sumNegLots += rl; }
       // Swap
       const rs = info.total_swap != null ? parseFloat(info.total_swap) : (hb.total_swap != null ? parseFloat(hb.total_swap) : NaN);
-      if (!isNaN(rs)) { sumSwap += rs; hasSwap = true; }
+      if (!isNaN(rs) && isConnected) { sumSwap += rs; hasSwap = true; }
       // Margin Use % — compute per account, take max; also track leverage of that account
       const rawMargin = info.margin != null ? parseFloat(info.margin) : (hb.margin != null ? parseFloat(hb.margin) : null);
       const rawEqMu = !isNaN(re) ? re : 0;

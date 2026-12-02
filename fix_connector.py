@@ -879,12 +879,18 @@ class CTraderFixAccount:
                             ticket_int = int(k)
                         except ValueError:
                             pass
-                        pos_details.append({
+                        pos_entry = {
                             "ticket": ticket_int,
                             "symbol": sym,
                             "comment": "",
                             "open_epoch": p.get("open_epoch") or now,
-                        })
+                        }
+                        if self._openapi_client and self._openapi_client.is_available:
+                            md = self._openapi_client._money_digits
+                            pid_lookup = ticket_int if ticket_int else k
+                            raw_swap = self._openapi_client._position_swaps.get(pid_lookup, 0)
+                            pos_entry["swap"] = round(raw_swap / (10 ** md), 2)
+                        pos_details.append(pos_entry)
                     info["lots_by_instrument"] = _lbi
                     info["position_details"] = pos_details
                 else:
@@ -3904,6 +3910,33 @@ class FixAccountManager:
                 )
                 return
 
+        def _fill_sort_key(f):
+            ep = f.get("open_epoch") or f.get("ts_epoch", 0) or 0
+            if not ep:
+                ts_str = f.get("open_time") or f.get("ts") or f.get("time") or ""
+                if ts_str:
+                    import re
+                    s = re.sub(r'\.\d+(?=\s*$|\s*[a-zA-Z]+$)', '', str(ts_str).strip().replace("T", " ").rstrip("Z"))
+                    for fmt in ("%Y-%m-%d %H:%M:%S", "%m/%d/%Y %I:%M:%S %p", "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d.%m.%Y %H:%M:%S"):
+                        try:
+                            ep = time.mktime(time.strptime(s, fmt))
+                            break
+                        except (ValueError, TypeError):
+                            continue
+            try:
+                ep = float(ep or 0)
+            except (ValueError, TypeError):
+                ep = 0.0
+            tk = f.get("ticket", 0)
+            try:
+                tk_num = int(tk)
+            except (ValueError, TypeError):
+                import re
+                m = re.match(r'^(\d+)', str(tk or ""))
+                tk_num = int(m.group(1)) if m else 0
+            return (ep, tk_num)
+
+        eligible_fills = []
         for fill in fills:
             if fill.get("account") != account_id:
                 continue
@@ -3914,6 +3947,13 @@ class FixAccountManager:
             # If a specific ticket was requested for rollback, skip others
             if target_ticket and str(ticket) != str(target_ticket) and not str(target_ticket).startswith("missing_"):
                 continue
+
+            eligible_fills.append(fill)
+
+        eligible_fills.sort(key=_fill_sort_key)
+
+        for fill in eligible_fills:
+            ticket = fill.get("ticket")
 
             # Found an open position to close.
             # Use custom_lot_size if provided, otherwise the fill's own lot size,

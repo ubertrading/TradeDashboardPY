@@ -1918,26 +1918,43 @@ class IForexAccountManager:
                                                 logger.info("[%s] iFOREX rollback: using specifically queued ticket %s", aid_, rbt)
                                                 break
 
-                                # 3. Find unclosed ticket from session fills for this account
+                                # 3. Find unclosed ticket from session fills for this account (oldest first)
                                 if not target:
                                     fills = sess_.get("fills", [])
-                                    for fill in fills:
-                                        t = fill.get("ticket")
-                                        if fill.get("account") == aid_ and t is not None and str(t) not in closed:
-                                            target = {"Ticket": t}
-                                            logger.info("[%s] iFOREX close: found ticket %s from session fills", aid_, t)
-                                            break
+                                    acct_fills = [
+                                        f for f in fills
+                                        if f.get("account") == aid_ and f.get("ticket") is not None and str(f.get("ticket")) not in closed
+                                    ]
+                                    def _ifx_fill_sort_key(f):
+                                        ep = f.get("open_epoch") or f.get("ts_epoch", 0) or 0
+                                        try:
+                                            ep = float(ep or 0)
+                                        except (ValueError, TypeError):
+                                            ep = 0.0
+                                        try:
+                                            tk_num = int(f.get("ticket") or 0)
+                                        except (ValueError, TypeError):
+                                            tk_num = 0
+                                        return (ep, tk_num)
+                                    acct_fills.sort(key=_ifx_fill_sort_key)
+                                    if acct_fills:
+                                        t = acct_fills[0].get("ticket")
+                                        target = {"Ticket": t}
+                                        logger.info("[%s] iFOREX close: found oldest ticket %s from session fills", aid_, t)
 
-                                # 4. Fallback: match open_orders that match the session pair and are not closed
+                                # 4. Fallback: match open_orders that match the session pair and are not closed (oldest first)
                                 if not target:
                                     clean_pair = pair_.upper().replace("/", "").replace(" ", "").replace("-", "")
+                                    candidates = []
                                     for o in open_pos:
                                         sym = str(o.get("Symbol", "")).upper().replace("/", "").replace(" ", "").replace("-", "")
                                         ot = o.get("Ticket")
                                         if (clean_pair.startswith(sym) or sym.startswith(clean_pair)) and ot and str(ot) not in closed:
-                                            target = o
-                                            logger.info("[%s] iFOREX close: found position ticket %s from open_orders for %s", aid_, ot, pair_)
-                                            break
+                                            candidates.append(o)
+                                    candidates.sort(key=lambda o: (float(o.get("open_epoch") or o.get("OpenEpoch") or o.get("ts_epoch") or 0), int(o.get("Ticket") or o.get("ticket") or 0)))
+                                    if candidates:
+                                        target = candidates[0]
+                                        logger.info("[%s] iFOREX close: found oldest position ticket %s from open_orders for %s", aid_, target.get("Ticket"), pair_)
 
                                 if not target:
                                     logger.warning("[%s] iFOREX close: no open position found to close for session %s "

@@ -782,10 +782,23 @@ class MT4DirectAccount:
                 pass
             return False
 
+    def _set_disconnected_state(self):
+        """Mark account as disconnected in ea_account_info and flag positions as unknown."""
+        self._connected = False
+        try:
+            info = self.dd.get("ea_account_info", {}).get(self.account_id)
+            if info:
+                info["connected"] = False
+                info["online"] = False
+                info["positions_unknown"] = True
+            self.dd.get("ea_heartbeats", {}).pop(self.account_id, None)
+        except Exception:
+            pass
+
     def stop(self):
         """Disconnect from the MT4 server."""
         self._running = False
-        self._connected = False
+        self._set_disconnected_state()
         _unregister_account(self)
         # Wait for heartbeat thread to exit before tearing down .NET objects
         if self._quote_thread and self._quote_thread.is_alive():
@@ -845,13 +858,14 @@ class MT4DirectAccount:
                                     break
                                 if _quote_buffer.CheckAndClearDisconnect(self.account_id):
                                     logger.warning("[%s] Disconnect detected via QuoteBuffer", self.account_id)
-                                    self._connected = False
+                                    self._set_disconnected_state()
                                     break
                             except Exception:
                                 pass
                         time.sleep(1)
                 else:
                     # Disconnected — attempt reconnect with backoff
+                    self._set_disconnected_state()
                     self._attempt_reconnect()
             except Exception as e:
                 logger.error("[%s] Heartbeat error: %s", self.account_id, e)
@@ -868,7 +882,7 @@ class MT4DirectAccount:
             pass
         if self._connected:
             logger.warning("[%s] Connection lost (detected by heartbeat)", self.account_id)
-            self._connected = False
+            self._set_disconnected_state()
         return False
 
     def _attempt_reconnect(self):
@@ -1260,6 +1274,7 @@ class MT4DirectAccount:
                     "open_epoch": oe,
                     "lots": float(o.get('Lots', 0.0) or 0.0),
                     "open_price": float(o.get('OpenPrice', 0.0) or 0.0),
+                    "swap": float(o.get('Swap', 0.0) or 0.0),
                 })
             info["position_details"] = pos_details
             info["last_update"] = time.time()
@@ -2517,10 +2532,23 @@ class MT5DirectAccount:
                 pass
             return False
 
+    def _set_disconnected_state(self):
+        """Mark account as disconnected in ea_account_info and flag positions as unknown."""
+        self._connected = False
+        try:
+            info = self.dd.get("ea_account_info", {}).get(self.account_id)
+            if info:
+                info["connected"] = False
+                info["online"] = False
+                info["positions_unknown"] = True
+            self.dd.get("ea_heartbeats", {}).pop(self.account_id, None)
+        except Exception:
+            pass
+
     def stop(self):
         """Disconnect from the MT5 server."""
         self._running = False
-        self._connected = False
+        self._set_disconnected_state()
         _unregister_account(self)
         # Wait for heartbeat thread to exit before tearing down .NET objects
         if self._quote_thread and self._quote_thread.is_alive():
@@ -2581,6 +2609,7 @@ class MT5DirectAccount:
                         time.sleep(1)
                 else:
                     # Disconnected — attempt reconnect with backoff
+                    self._set_disconnected_state()
                     self._attempt_reconnect()
             except Exception as e:
                 logger.error("[%s] MT5 Heartbeat error: %s", self.account_id, e)
@@ -2597,7 +2626,7 @@ class MT5DirectAccount:
             pass
         if self._connected:
             logger.warning("[%s] MT5 Connection lost (detected by heartbeat)", self.account_id)
-            self._connected = False
+            self._set_disconnected_state()
         return False
 
     def _attempt_reconnect(self):
@@ -2923,7 +2952,7 @@ class MT5DirectAccount:
 
     def _push_positions(self):
         """Push open position tickets into ea_account_info."""
-        if not self._client:
+        if not self._client or not self._connected:
             return
         try:
             info = self.dd["ea_account_info"].get(self.account_id, {})
@@ -2938,7 +2967,7 @@ class MT5DirectAccount:
                 logger.debug("[%s] MT5 _push_positions raw_types: %s -> %d tickets", self.account_id, raw_types, len(tickets))
             
             # Zero-drop debounce guard: if we previously had N positions and now see 0,
-            # check order history to immediately confirm closed tickets, or require 3 consecutive zero reads (~1.5s).
+            # require order history confirmation before accepting 0 positions.
             prev_tickets = info.get("open_tickets")
             if prev_tickets and len(prev_tickets) > 0 and len(tickets) == 0:
                 if self._confirm_closed_tickets(prev_tickets):
@@ -2946,15 +2975,13 @@ class MT5DirectAccount:
                     self._empty_reads = 3
                 else:
                     self._empty_reads += 1
-
-                if self._empty_reads < 3:
                     logger.warning(
                         "[%s] _push_positions: 0 orders returned but had %d open — "
-                        "debouncing zero read (%d/3) to prevent false cascade",
+                        "order history does not confirm closure (%d polls). "
+                        "Holding previous tickets to prevent false cascade.",
                         self.account_id, len(prev_tickets), self._empty_reads
                     )
                     return
-                logger.info("[%s] _push_positions: 0 orders confirmed over 3 polls — updating open_tickets to []", self.account_id)
             else:
                 self._empty_reads = 0
 
@@ -2965,9 +2992,17 @@ class MT5DirectAccount:
                 drop_count = len(prev_tickets) - len(tickets)
                 drop_ratio = drop_count / len(prev_tickets)
                 if drop_ratio > 0.15:
-                    # If current read is 0 positions and empty_reads >= 3, zero read is confirmed!
-                    if len(tickets) == 0 and self._empty_reads >= 3:
-                        logger.info("[%s] _push_positions: zero positions confirmed over 3 polls — bypassing drop guard", self.account_id)
+                    if len(tickets) == 0:
+                        if self._confirm_closed_tickets(prev_tickets):
+                            logger.info("[%s] _push_positions: zero positions confirmed via order history — bypassing drop guard", self.account_id)
+                        else:
+                            self._partial_read_count += 1
+                            logger.warning(
+                                "[%s] _push_positions: zero positions without order history confirmation — "
+                                "holding drop guard (poll %d) to prevent false liquidation.",
+                                self.account_id, self._partial_read_count
+                            )
+                            return
                     else:
                         self._partial_read_count += 1
                         if self._partial_read_count < 3:
@@ -3047,6 +3082,7 @@ class MT5DirectAccount:
                     "open_epoch": oe,
                     "lots": float(o.get('Lots', 0.0) or 0.0),
                     "open_price": float(o.get('OpenPrice', 0.0) or 0.0),
+                    "swap": float(o.get('Swap', 0.0) or 0.0),
                 })
             info["position_details"] = pos_details
             info["last_update"] = time.time()
@@ -4954,14 +4990,15 @@ class MTDirectManager:
                 "group_label": acct.config.get("group_label", acct.label),
                 "type": acct.conn_type,
                 "connected": acct.connected,
-                "balance": info.get("balance"),
-                "equity": info.get("equity"),
-                "margin": info.get("margin"),
+                "balance": info.get("balance") if acct.connected else None,
+                "equity": info.get("equity") if acct.connected else None,
+                "margin": info.get("margin") if acct.connected else None,
                 "leverage": info.get("leverage"),
-                "total_pnl": info.get("total_pnl"),
-                "total_swap": info.get("total_swap"),
-                "total_lots": info.get("total_lots"),
-                "positions": info.get("positions"),
+                "total_pnl": info.get("total_pnl") if acct.connected else None,
+                "total_swap": info.get("total_swap") if acct.connected else None,
+                "total_lots": info.get("total_lots") if acct.connected else None,
+                "positions": info.get("positions") if acct.connected else None,
+                "positions_unknown": not acct.connected,
                 "server": acct.config.get("server", ""),
                 "login": acct.config.get("login", ""),
                 "last_error": acct._last_error,
@@ -5536,6 +5573,32 @@ class MTDirectManager:
 
     def _send_close_command(self, direct_acct, session, account_id, pair, lot_size, comment, is_limit=False, limit_dist=0, limit_batch=1, limit_days=0):
         """Send a close order for the oldest open position tracked in fills."""
+        def _fill_sort_key(f):
+            ep = f.get("open_epoch") or f.get("ts_epoch", 0) or 0
+            if not ep:
+                ts_str = f.get("open_time") or f.get("ts") or f.get("time") or ""
+                if ts_str:
+                    import re
+                    s = re.sub(r'\.\d+(?=\s*$|\s*[a-zA-Z]+$)', '', str(ts_str).strip().replace("T", " ").rstrip("Z"))
+                    for fmt in ("%Y-%m-%d %H:%M:%S", "%m/%d/%Y %I:%M:%S %p", "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d.%m.%Y %H:%M:%S"):
+                        try:
+                            ep = time.mktime(time.strptime(s, fmt))
+                            break
+                        except (ValueError, TypeError):
+                            continue
+            try:
+                ep = float(ep or 0)
+            except (ValueError, TypeError):
+                ep = 0.0
+            tk = f.get("ticket", 0)
+            try:
+                tk_num = int(tk)
+            except (ValueError, TypeError):
+                import re
+                m = re.match(r'^(\d+)', str(tk or ""))
+                tk_num = int(m.group(1)) if m else 0
+            return (ep, tk_num)
+
         fills = session.get("fills", [])
         close_fills = session.get("close_fills", [])
         closed_tickets = {f["ticket"] for f in close_fills if f.get("account") == account_id}
@@ -5795,6 +5858,7 @@ class MTDirectManager:
                         continue
             eligible_fills.append(fill)
 
+        eligible_fills.sort(key=_fill_sort_key)
         batch_count = int(limit_batch) if is_limit else 1
         processed_count = 0
 
