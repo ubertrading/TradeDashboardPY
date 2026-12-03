@@ -1049,6 +1049,9 @@ class MT4DirectAccount:
         except Exception:
             pass
 
+        if self._connected:
+            info["connected"] = True
+            info["online"] = True
         info["last_update"] = time.time()
 
 
@@ -1277,6 +1280,9 @@ class MT4DirectAccount:
                     "swap": float(o.get('Swap', 0.0) or 0.0),
                 })
             info["position_details"] = pos_details
+            info["positions_unknown"] = False
+            info["connected"] = True
+            info["online"] = True
             info["last_update"] = time.time()
             self.dd["ea_account_info"][self.account_id] = info
         except Exception as e:
@@ -2923,6 +2929,9 @@ class MT5DirectAccount:
         except Exception:
             pass
 
+        if self._connected:
+            info["connected"] = True
+            info["online"] = True
         info["last_update"] = time.time()
         self.dd["ea_heartbeats"][self.account_id] = time.time()
 
@@ -3085,6 +3094,9 @@ class MT5DirectAccount:
                     "swap": float(o.get('Swap', 0.0) or 0.0),
                 })
             info["position_details"] = pos_details
+            info["positions_unknown"] = False
+            info["connected"] = True
+            info["online"] = True
             info["last_update"] = time.time()
             self.dd["ea_account_info"][self.account_id] = info
         except Exception as e:

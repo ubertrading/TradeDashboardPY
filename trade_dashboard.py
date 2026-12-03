@@ -7674,7 +7674,7 @@ def _get_live_position_count(account, session):
         is_netting = False
         data_available = False
 
-        # 1. Query MT Direct Manager
+        # 1. Query MT Direct Manager (direct pythonnet connectors expose get_positions())
         if mt_direct_manager and hasattr(mt_direct_manager, "accounts") and account in mt_direct_manager.accounts:
             acct_obj = mt_direct_manager.accounts.get(account)
             if acct_obj and hasattr(acct_obj, "get_positions"):
@@ -7684,10 +7684,10 @@ def _get_live_position_count(account, session):
                     t = p.get("ticket") or p.get("id")
                     if t:
                         live_tickets.add(_normalize_ticket(t))
-        # 2. Query EA polled / general account info cache
-        else:
+        # 2. Query EA polled / general account info cache (also used for MtBridgeService accounts)
+        if not data_available:
             ainfo = ea_account_info.get(account, {}) or account_info.get(account, {})
-            if ainfo:
+            if ainfo and not ainfo.get("positions_unknown") and ainfo.get("connected") is not False:
                 last_upd = ainfo.get("last_update", 0)
                 if last_upd > 0 and (now_ts - last_upd) < 30:
                     data_available = True
@@ -7695,6 +7695,7 @@ def _get_live_position_count(account, session):
                     open_tkts_raw = ainfo.get("open_tickets")
                     if open_tkts_raw is not None:
                         live_tickets = set(_normalize_ticket(t) for t in open_tkts_raw)
+                    live_pos_list = ainfo.get("position_details") or []
 
         if not data_available:
             return None
@@ -7763,6 +7764,68 @@ def _get_live_position_count(account, session):
         print(f"[LIVE-POS-CHECK] Query error for {account}: {e}")
 
     return None
+
+
+def _get_tracked_open_count(session, account):
+    """Return tracked open position count for `account` using fills minus close_fills.
+
+    Falls back to `filled - closed` counters when no fill records exist for `account`.
+    """
+    acct_fills = [f for f in session.get("fills", []) if f.get("account") == account]
+    if acct_fills:
+        close_set = {
+            _normalize_ticket(cf.get("ticket"))
+            for cf in session.get("close_fills", [])
+            if cf.get("account") == account and cf.get("ticket") is not None
+        }
+        return sum(1 for f in acct_fills if _normalize_ticket(f.get("ticket")) not in close_set)
+    filled_cnt = session.get("filled", {}).get(account, 0)
+    closed_cnt = session.get("closed", {}).get(account, 0)
+    return max(0, filled_cnt - closed_cnt)
+
+
+def _schedule_cycle_fail_rollback(session, session_id, account, source_label=""):
+    """Schedule rollback close(s) on paired sides when a cycle reopen fails.
+
+    Uses live broker position counts when available and falls back to tracked
+    net open counts (`fills - close_fills`) rather than raw cumulative `filled`.
+    """
+    # Brief pause: allow broker position list to settle after close before querying live counts.
+    time.sleep(1.5)
+    tag = f" ({source_label})" if source_label else ""
+    acct_live = _get_live_position_count(account, session)
+    for other_acc in session.get("sides", {}):
+        if other_acc == account:
+            continue
+        other_live = _get_live_position_count(other_acc, session)
+        if acct_live is not None and other_live is not None:
+            if other_live > acct_live:
+                diff = other_live - acct_live
+                max_safe_rb = max(1, session.get("filled", {}).get(other_acc, 0), session.get("total_positions", 1))
+                diff = min(diff, max_safe_rb)
+                rb = session.setdefault("rollback_needed", {})
+                rb[other_acc] = max(rb.get(other_acc, 0), diff)
+                _log_event(session_id, other_acc, "rollback_triggered",
+                           f"Cycle error on {account}{tag} — live imbalance: {other_acc} ({other_live}) vs {account} ({acct_live}). Scheduling {diff} rollback close(s) on {other_acc}")
+            else:
+                print(f"[ROLLBACK-SKIP] Cycle error on {account}{tag}, but live open positions are intact ({other_live} vs {acct_live}). Skipping rollback.")
+                _log_event(session_id, account, "rollback_skipped",
+                           f"Cycle error on {account}{tag}, but live open positions are intact: {other_acc} ({other_live}) vs {account} ({acct_live}). Skipping rollback.")
+        else:
+            my_open = _get_tracked_open_count(session, account)
+            other_open = _get_tracked_open_count(session, other_acc)
+            if other_open > my_open:
+                diff = other_open - my_open
+                max_safe_rb = max(1, session.get("filled", {}).get(other_acc, 0), session.get("total_positions", 1))
+                diff = min(diff, max_safe_rb)
+                rb = session.setdefault("rollback_needed", {})
+                rb[other_acc] = max(rb.get(other_acc, 0), diff)
+                _log_event(session_id, other_acc, "rollback_triggered",
+                           f"Cycle error on {account}{tag} — tracked imbalance: {other_acc} ({other_open}) vs {account} ({my_open}). Scheduling {diff} rollback close(s) on {other_acc} (fallback counter check)")
+            else:
+                print(f"[ROLLBACK-SKIP] Cycle error on {account}{tag}, tracked open counts intact ({other_open} vs {my_open}). Skipping rollback.")
+                _log_event(session_id, account, "rollback_skipped",
+                           f"Cycle error on {account}{tag}, tracked open counts intact: {other_acc} ({other_open}) vs {account} ({my_open}). Skipping rollback.")
 
 # ─── Cycle executed-price helpers ───────────────────────────────────────────
 def _get_executed_close_price(account, ticket, symbol, fallback=None):
@@ -10991,8 +11054,59 @@ def _run_hedge_monitor_all():
                 other_accounts = [a for a in sides if a != account]
                 tickets_to_close = []
 
+                # Compute live/tracked open counts AFTER recording external closes so we never
+                # trigger a paired close when the strategy hedge is already balanced (e.g. after
+                # manually closing an unlinked ticket on the paired side to restore balance).
+                acct_open_now = _get_live_position_count(account, session)
+                if acct_open_now is None:
+                    acct_open_now = _get_tracked_open_count(session, account)
+                other_open_counts = {}
+                excess_by_other = {}
+                for other_acc in other_accounts:
+                    other_open_now = _get_live_position_count(other_acc, session)
+                    if other_open_now is None:
+                        other_open_now = _get_tracked_open_count(session, other_acc)
+                    other_open_counts[other_acc] = other_open_now
+                    excess_by_other[other_acc] = max(0, other_open_now - acct_open_now)
+
+                total_excess_needed = sum(excess_by_other.values())
+                if total_excess_needed <= 0:
+                    counts_summary = ", ".join(
+                        f"{oa}={other_open_counts[oa]}" for oa in other_accounts
+                    )
+                    missing_str = ", ".join(str(t) for t in sorted(missing_tickets, key=str))
+                    strat_name = ""
+                    if _hm_strat_id and _hm_strat_id in strategies:
+                        strat_name = strategies[_hm_strat_id].get("name", "")
+                    pair_label = session.get("pair", "")
+                    bal_msg = (
+                        f"Detected {len(missing_tickets)} externally closed position(s) on {account} "
+                        f"({missing_str}), but strategy hedge is already balanced "
+                        f"({account}={acct_open_now}, {counts_summary}) — no rebalance close triggered."
+                    )
+                    print(f"[HEDGE-REBAL] acct={account} sid={sid[:8]}: {bal_msg}")
+                    _log_event(sid, account, "hedge_external_close_balanced", bal_msg)
+                    tg_bal_msg = (
+                        f"ℹ️ <b>EXTERNAL CLOSE — HEDGE ALREADY BALANCED</b>\n"
+                        f"Strategy: <b>{strat_name or sid[:8]}</b> ({pair_label})\n"
+                        f"Account: <b>{account}</b>\n"
+                        f"Closed externally: {len(missing_tickets)} position(s) (<code>{missing_str}</code>)\n"
+                        f"Open positions: {account}={acct_open_now}, {counts_summary}\n"
+                        f"No rebalance close triggered (hedge already balanced)."
+                    )
+                    threading.Thread(
+                        target=_send_telegram,
+                        kwargs={"message": tg_bal_msg, "account_id": account},
+                        daemon=True,
+                        name=f"HedgeBalNotice-{sid[:8]}",
+                    ).start()
+                    _save_sessions()
+                    _check_session_completion(session)
+                    continue
+
                 # Rebuild close tickets set now that we've added the external closes
                 all_close_tickets = set(_normalize_ticket(f["ticket"]) for f in session.get("close_fills", []))
+                queued_per_other = {oa: 0 for oa in other_accounts}
 
                 # Build per-account fill lists (chronological order)
                 acct_fills_ordered = [f for f in session.get("fills", [])
@@ -11006,6 +11120,8 @@ def _run_hedge_monitor_all():
 
                     if missing_idx is not None:
                         for other_acc in other_accounts:
+                            if queued_per_other[other_acc] >= excess_by_other[other_acc]:
+                                continue
                             other_fills_ordered = [f for f in session.get("fills", [])
                                                    if f.get("account") == other_acc]
                             if missing_idx < len(other_fills_ordered):
@@ -11014,24 +11130,29 @@ def _run_hedge_monitor_all():
                                 if (_normalize_ticket(paired_fill["ticket"]) not in all_close_tickets
                                         and _normalize_ticket(paired_fill["ticket"]) not in already_queued):
                                     tickets_to_close.append((other_acc, _normalize_ticket(paired_fill["ticket"])))
+                                    queued_per_other[other_acc] += 1
                                     print(f"[HEDGE-REBAL] Paired: closed ticket {missing_t} on {account} "
                                           f"(fill #{missing_idx + 1}) "
                                           f"→ will close ticket {paired_fill['ticket']} on {other_acc} "
                                           f"(fill #{missing_idx + 1})")
 
-                # Step 4: Fallback — close oldest on other side if pairing didn't find all
-                if len(tickets_to_close) < len(missing_tickets):
-                    shortfall = len(missing_tickets) - len(tickets_to_close)
-                    already_queued = set(t for _, t in tickets_to_close)
-                    for other_acc in other_accounts:
-                        other_fills = [f for f in session.get("fills", [])
-                                       if f.get("account") == other_acc
-                                       and _normalize_ticket(f["ticket"]) not in all_close_tickets
-                                       and _normalize_ticket(f["ticket"]) not in already_queued]
-                        other_fills.sort(key=lambda x: (x.get("ts_epoch") or 0))
-                        for f in other_fills[:shortfall]:
-                            tickets_to_close.append((other_acc, _normalize_ticket(f["ticket"])))
-                            print(f"[HEDGE-REBAL] Fallback: will close oldest ticket {f['ticket']} on {other_acc}")
+                # Step 4: Fallback — close oldest on other side up to remaining excess
+                already_queued = set(t for _, t in tickets_to_close)
+                for other_acc in other_accounts:
+                    rem_excess = excess_by_other[other_acc] - queued_per_other[other_acc]
+                    if rem_excess <= 0:
+                        continue
+                    other_fills = [f for f in session.get("fills", [])
+                                   if f.get("account") == other_acc
+                                   and _normalize_ticket(f["ticket"]) not in all_close_tickets
+                                   and _normalize_ticket(f["ticket"]) not in already_queued]
+                    other_fills.sort(key=lambda x: (x.get("ts_epoch") or 0))
+                    for f in other_fills[:rem_excess]:
+                        t_norm = _normalize_ticket(f["ticket"])
+                        tickets_to_close.append((other_acc, t_norm))
+                        already_queued.add(t_norm)
+                        queued_per_other[other_acc] += 1
+                        print(f"[HEDGE-REBAL] Fallback: will close oldest ticket {f['ticket']} on {other_acc}")
 
                 # Queue the paired closes via rollback mechanism with specific tickets
                 user_rejected = session.get("rollback_user_rejected", {})
@@ -15351,39 +15472,7 @@ def trade_result():
                                 session["cycle_progress"] = {}
                                 
                                 # Auto-rollback on cycle fail (with Position Reality Check)
-                                # Brief pause: allow broker position list to settle after close
-                                # before querying live counts (avoids transient 0-count on the
-                                # cycled account right after close is confirmed).
-                                time.sleep(1.5)
-                                acct_live = _get_live_position_count(account, session)
-                                for other_acc in session.get("sides", {}):
-                                    if other_acc == account:
-                                        continue
-                                    other_live = _get_live_position_count(other_acc, session)
-                                    if acct_live is not None and other_live is not None:
-                                        if other_live > acct_live:
-                                            diff = other_live - acct_live
-                                            max_safe_rb = max(1, session.get("filled", {}).get(other_acc, 0), session.get("total_positions", 1))
-                                            diff = min(diff, max_safe_rb)
-                                            rb = session.setdefault("rollback_needed", {})
-                                            rb[other_acc] = rb.get(other_acc, 0) + diff
-                                            _log_event(session_id, other_acc, "rollback_triggered",
-                                                       f"Cycle error on {account} — live imbalance: {other_acc} ({other_live}) vs {account} ({acct_live}). Scheduling {diff} rollback close(s) on {other_acc}")
-                                        else:
-                                            print(f"[ROLLBACK-SKIP] Cycle error on {account}, but live open positions are intact ({other_live} vs {acct_live}). Skipping rollback.")
-                                            _log_event(session_id, account, "rollback_skipped",
-                                                       f"Cycle error on {account}, but live open positions are intact: {other_acc} ({other_live}) vs {account} ({acct_live}). Skipping rollback.")
-                                    else:
-                                        my_filled = session.get("filled", {}).get(account, 0)
-                                        other_filled = session.get("filled", {}).get(other_acc, 0)
-                                        if other_filled > my_filled:
-                                            diff = other_filled - my_filled
-                                            max_safe_rb = max(1, other_filled, session.get("total_positions", 1))
-                                            diff = min(diff, max_safe_rb)
-                                            rb = session.setdefault("rollback_needed", {})
-                                            rb[other_acc] = rb.get(other_acc, 0) + diff
-                                            _log_event(session_id, other_acc, "rollback_triggered",
-                                                       f"Cycle error on {account} — scheduling {diff} rollback close(s) on {other_acc} (fallback counter check)")
+                                _schedule_cycle_fail_rollback(session, session_id, account)
 
                                 session["cycle_fail_ts"] = time.time()  # Cooldown: suppress hedge monitor for 30s
                                 _save_sessions()
@@ -32542,39 +32631,7 @@ if __name__ == '__main__':
                                     session["cycle_fail_ts"] = time.time()
                                     
                                     # Auto-rollback on cycle fail (with Position Reality Check)
-                                    # Brief pause: allow broker position list to settle after close
-                                    # before querying live counts (avoids transient 0-count on the
-                                    # cycled account right after close is confirmed).
-                                    time.sleep(1.5)
-                                    acct_live = _get_live_position_count(account, session)
-                                    for other_acc in session.get("sides", {}):
-                                        if other_acc == account:
-                                            continue
-                                        other_live = _get_live_position_count(other_acc, session)
-                                        if acct_live is not None and other_live is not None:
-                                            if other_live > acct_live:
-                                                diff = other_live - acct_live
-                                                max_safe_rb = max(1, session.get("filled", {}).get(other_acc, 0), session.get("total_positions", 1))
-                                                diff = min(diff, max_safe_rb)
-                                                rb = session.setdefault("rollback_needed", {})
-                                                rb[other_acc] = rb.get(other_acc, 0) + diff
-                                                _log_event(session_id, other_acc, "rollback_triggered",
-                                                           f"Cycle error on {account} (MT-DIRECT) — live imbalance: {other_acc} ({other_live}) vs {account} ({acct_live}). Scheduling {diff} rollback close(s) on {other_acc}")
-                                            else:
-                                                print(f"[ROLLBACK-SKIP] Cycle error on {account} (MT-DIRECT), but live open positions are intact ({other_live} vs {acct_live}). Skipping rollback.")
-                                                _log_event(session_id, account, "rollback_skipped",
-                                                           f"Cycle error on {account} (MT-DIRECT), but live open positions are intact: {other_acc} ({other_live}) vs {account} ({acct_live}). Skipping rollback.")
-                                        else:
-                                            my_filled = session.get("filled", {}).get(account, 0)
-                                            other_filled = session.get("filled", {}).get(other_acc, 0)
-                                            if other_filled > my_filled:
-                                                diff = other_filled - my_filled
-                                                max_safe_rb = max(1, other_filled, session.get("total_positions", 1))
-                                                diff = min(diff, max_safe_rb)
-                                                rb = session.setdefault("rollback_needed", {})
-                                                rb[other_acc] = rb.get(other_acc, 0) + diff
-                                                _log_event(session_id, other_acc, "rollback_triggered",
-                                                           f"Cycle error on {account} (MT-DIRECT) — scheduling {diff} rollback close(s) on {other_acc} (fallback counter check)")
+                                    _schedule_cycle_fail_rollback(session, session_id, account, source_label="MT-DIRECT")
 
                                     _save_sessions()
                                     _mt_msg = (f"Cycle reopen FAILED after {_mt_retries} attempts on "

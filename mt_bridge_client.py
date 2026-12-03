@@ -499,6 +499,8 @@ class MtBridgeAccount:
         acct["conn_type"] = self.conn_type
         acct["direct_mode"] = True
         acct["connected"] = info.get("connected", False)
+        if acct["connected"]:
+            acct["online"] = True
         acct["last_update"] = time.time()
 
         # Statement identity fields
@@ -799,6 +801,8 @@ class MtBridgeAccount:
             _sbi[sym_key] = round(_sbi.get(sym_key, 0.0) + swap_val, 2)
         acct["swap_by_instrument"] = _sbi
 
+        acct["positions_unknown"] = False
+        acct["online"] = True
         acct["last_update"] = time.time()
 
         # Sync imported session filled count with the broker-confirmed position count.
