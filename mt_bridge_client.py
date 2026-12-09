@@ -567,28 +567,65 @@ class MtBridgeAccount:
         return None
 
     def _confirm_closed_tickets(self, prev_tickets):
-        """Query recent deal history (last 5 minutes) to verify if previously open tickets were closed on broker."""
+        """Query recent deal/position history to verify if previously open tickets were closed on broker."""
         if not prev_tickets:
             return False
         try:
-            to_ts = int(time.time())
-            from_ts = to_ts - 300  # last 5 minutes
+            now_ts = int(time.time())
+            # Pad +24h ahead for broker server timezones ahead of UTC (e.g. UTC+2/UTC+3)
+            # and look back 24h so closes aren't missed if >5 minutes have elapsed.
+            from_ts = now_ts - 86400
+            to_ts = now_ts + 86400
             url = f"/api/accounts/{self.account_id}/history?from={from_ts}&to={to_ts}"
             res = _get(url, timeout=5)
             if not res or not isinstance(res, dict):
                 return False
-            deals = res.get("deals", []) or res.get("orders", []) or res.get("closed_orders", [])
+
             closed_tickets = set()
-            for d in deals:
-                if isinstance(d, dict):
-                    t = d.get("ticket") or d.get("ticket_id") or d.get("id") or d.get("order")
-                    if t:
-                        closed_tickets.add(t)
-                        closed_tickets.add(str(t))
-                        if str(t).isdigit():
-                            closed_tickets.add(int(t))
+
+            def _add_ticket(val):
+                if not val:
+                    return
+                closed_tickets.add(val)
+                s = str(val)
+                closed_tickets.add(s)
+                if s.isdigit():
+                    closed_tickets.add(int(s))
+                norm = _normalize_ticket(val)
+                if norm:
+                    closed_tickets.add(norm)
+                    closed_tickets.add(str(norm))
+
+            # MT5 history returns closed positions under "positions" (ticket == position ID).
+            for p in (res.get("positions") or []):
+                if not isinstance(p, dict):
+                    continue
+                ptype = str(p.get("type", "")).lower()
+                if not p.get("symbol") and ptype not in ("buy", "sell"):
+                    continue
+                for k in ("ticket", "ticket_id", "id", "position", "position_id"):
+                    _add_ticket(p.get(k))
+
+            # MT4 history returns closed orders under "deals" (ticket == order ticket).
+            # MT5 history returns execution deals under "deals" where "position" is the position ID;
+            # ignore opening ("in") deals so newly opened positions aren't mistaken for closures.
+            for d in (res.get("deals") or res.get("closed_orders") or []):
+                if not isinstance(d, dict):
+                    continue
+                if str(d.get("direction", "")).lower() == "in":
+                    continue
+                for k in ("position", "position_id", "ticket", "ticket_id", "id", "order"):
+                    _add_ticket(d.get(k))
+
             for t in prev_tickets:
-                if t in closed_tickets or str(t) in closed_tickets or (str(t).isdigit() and int(t) in closed_tickets):
+                norm_t = _normalize_ticket(t)
+                if (
+                    t in closed_tickets
+                    or str(t) in closed_tickets
+                    or (str(t).isdigit() and int(t) in closed_tickets)
+                    or norm_t in closed_tickets
+                    or str(norm_t) in closed_tickets
+                ):
                     logger.info("[%s] _confirm_closed_tickets: confirmed ticket %s closed in deal history!", self.account_id, t)
                     return True
         except Exception as e:
@@ -602,6 +639,7 @@ class MtBridgeAccount:
         positions = _get(f"/api/accounts/{self.account_id}/positions", timeout=10)
         if positions is None or isinstance(positions, dict) and "error" in positions:
             return
+        history_confirmed_zero = None
         # If the bridge returns an empty list but reports not connected, this is
         # likely the stagger window before the live handshake completes.  Skip
         # writing so stale positions from a previous session are not overwritten
@@ -621,7 +659,11 @@ class MtBridgeAccount:
             prev_count = info.get("open_count", 0)
             prev_tickets = info.get("open_tickets", [])
             if prev_count > 0:
-                if prev_tickets and self._confirm_closed_tickets(prev_tickets):
+                if prev_tickets:
+                    history_confirmed_zero = self._confirm_closed_tickets(prev_tickets)
+                else:
+                    history_confirmed_zero = False
+                if history_confirmed_zero:
                     logger.info("[%s] _push_positions: closed ticket confirmed in deal history — immediately confirming zero positions!", self.account_id)
                     self._empty_reads = 3
                 else:
@@ -751,18 +793,28 @@ class MtBridgeAccount:
             drop_count = len(prev_tickets) - len(tickets)
             drop_ratio = drop_count / len(prev_tickets)
             if drop_ratio > 0.15:
-                # If current read is 0 positions, require deal history confirmation
+                # If current read is 0 positions, require deal history confirmation (or 10 consecutive zero polls)
                 if len(tickets) == 0:
-                    if self._confirm_closed_tickets(prev_tickets):
+                    confirmed = (
+                        history_confirmed_zero
+                        if history_confirmed_zero is not None
+                        else self._confirm_closed_tickets(prev_tickets)
+                    )
+                    if confirmed:
                         logger.info("[%s] _push_positions (bridge): zero positions confirmed via deal history — bypassing drop guard", self.account_id)
                     else:
                         self._partial_read_count += 1
-                        logger.warning(
-                            "[%s] _push_positions (bridge): zero positions without deal history confirmation — "
-                            "holding drop guard (poll %d) to prevent false liquidation.",
-                            self.account_id, self._partial_read_count
+                        if self._partial_read_count < 10:
+                            logger.warning(
+                                "[%s] _push_positions (bridge): zero positions without deal history confirmation — "
+                                "holding drop guard (poll %d/10) to prevent false liquidation.",
+                                self.account_id, self._partial_read_count
+                            )
+                            return
+                        logger.info(
+                            "[%s] _push_positions (bridge): zero positions persisted over 10 polls without deal history confirmation — accepting 0 positions.",
+                            self.account_id
                         )
-                        return
                 else:
                     self._partial_read_count += 1
                     if self._partial_read_count < 10:

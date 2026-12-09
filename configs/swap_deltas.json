@@ -12,7 +12,14 @@
     }
   },
   "delta": {},
-  "delta_by_instrument": {},
+  "delta_by_instrument": {
+    "DEMO-MT4-1218954455": {
+      "USDCHF": 145.11
+    },
+    "DEMO-MT5-52769010": {
+      "USDCHF": -237.3
+    }
+  },
   "storage_fees": {},
   "storage_fees_by_instrument": {},
   "snapshot_date": "2026-12-02",

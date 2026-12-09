@@ -7352,8 +7352,8 @@ threading.Thread(target=_disbalance_alert_loop, daemon=True, name="DisbalanceAle
 
 
 # ─── Negative Swap / Swap Charged Alert ──────────────────────────────────────
-_negative_swap_alert_cooldowns = {}  # account_id -> last alert timestamp
-_NEGATIVE_SWAP_ALERT_COOLDOWN_SEC = 3600  # maximum 1 alert per hour per account
+_negative_swap_alert_cooldowns = {}  # account_id -> timestamp of alert for current episode
+_negative_swap_alert_lock = threading.Lock()
 _NEGATIVE_SWAP_CHECK_INTERVAL_SEC = 60    # check every 60 seconds
 _prev_ticket_swaps = {}   # account_id -> {ticket_str: float}
 _prev_netting_swaps = {}  # account_id -> (total_swap, abs_lots, pos_count)
@@ -7452,11 +7452,18 @@ def _check_negative_swap_alerts():
       - Negative per-instrument swap (swap_by_instrument[sym] < -0.005)
       - Negative swap charge on an open ticket / non-shrinking netting position
     Positive (paying) swap and zero swap do NOT trigger alerts.
-    A 1-hour cooldown per account prevents repeated alerts.
+    Sends at most 1 alert per account per ongoing swap-charging episode (resets
+    when all positions close or swap returns to non-negative).
     """
     if not dashboard_settings.get("swap_negative_alert_enabled", True):
         app.logger.info("[SWAP-NEG-ALERT] Negative swap alerts disabled in settings.")
         return
+
+    with _negative_swap_alert_lock:
+        _run_negative_swap_alert_check()
+
+
+def _run_negative_swap_alert_check():
 
     with lock:
         ea_snap = {k: dict(v) for k, v in ea_account_info.items()}
@@ -7502,6 +7509,7 @@ def _check_negative_swap_alerts():
         if not _account_has_positions(acct_id):
             _prev_ticket_swaps.pop(acct_id, None)
             _prev_netting_swaps.pop(acct_id, None)
+            _negative_swap_alert_cooldowns.pop(acct_id, None)
             continue
 
         total_swap, counted, neg_instruments, ticket_swaps, ticket_symbols, abs_lots = _extract_account_swap_metrics(info)
@@ -7537,11 +7545,12 @@ def _check_negative_swap_alerts():
         is_neg_total = (total_swap is not None and total_swap < -0.005)
         is_charging = is_neg_total or bool(neg_instruments) or bool(ticket_charges) or (netting_charge_delta < -0.005)
         if not is_charging:
+            if total_swap is not None and total_swap >= -0.005:
+                _negative_swap_alert_cooldowns.pop(acct_id, None)
             continue  # paying swap or 0 swap — all good
 
-        # Cooldown gate
-        last_alert = _negative_swap_alert_cooldowns.get(acct_id, 0)
-        if now - last_alert < _NEGATIVE_SWAP_ALERT_COOLDOWN_SEC:
+        # One-shot gate per ongoing swap-charging episode
+        if acct_id in _negative_swap_alert_cooldowns:
             continue
 
         grp = (man_snap.get(acct_id, {}).get("group_label") or
@@ -10858,10 +10867,19 @@ def _run_hedge_monitor_all():
                                         print(f"[HEDGE-REBAL] acct={account}: _confirm_closed_tickets warning: {_e}")
                                 if not has_history_confirmation and hasattr(acct_obj, 'get_deal_history'):
                                     try:
-                                        dh = acct_obj.get_deal_history(int(now_ts) - 300, int(now_ts), exclude_balance=True, timeout=5)
+                                        dh = acct_obj.get_deal_history(int(now_ts) - 86400, int(now_ts) + 86400, exclude_balance=True, timeout=5)
                                         if dh and isinstance(dh, dict):
-                                            deals = dh.get("deals") or dh.get("orders") or []
-                                            deal_tickets = {str(d.get("ticket") or d.get("order") or d.get("position")) for d in deals if (d.get("ticket") or d.get("order") or d.get("position"))}
+                                            deal_tickets = set()
+                                            for p in (dh.get("positions") or []):
+                                                if isinstance(p, dict):
+                                                    for k in ("ticket", "position", "position_id"):
+                                                        if p.get(k):
+                                                            deal_tickets.add(str(p.get(k)))
+                                            for d in (dh.get("deals") or dh.get("orders") or []):
+                                                if isinstance(d, dict) and str(d.get("direction", "")).lower() != "in":
+                                                    for k in ("position", "position_id", "ticket", "order"):
+                                                        if d.get(k):
+                                                            deal_tickets.add(str(d.get(k)))
                                             if any(str(ct) in deal_tickets for ct in check_tickets):
                                                 has_history_confirmation = True
                                     except Exception as _e:
@@ -19707,9 +19725,9 @@ def test_missing_swap_check():
 
 @app.route('/api/settings/test_negative_swap_check', methods=['POST'])
 def test_negative_swap_check():
-    """Trigger negative swap alert evaluation manually (bypasses cooldown)."""
-    global _negative_swap_alert_cooldowns
-    _negative_swap_alert_cooldowns = {}  # clear cooldowns so test always fires
+    """Trigger negative swap alert evaluation manually (bypasses one-shot gate)."""
+    with _negative_swap_alert_lock:
+        _negative_swap_alert_cooldowns.clear()  # clear alerted state so test always fires
     threading.Thread(target=_check_negative_swap_alerts, daemon=True, name="ManualNegativeSwapCheck").start()
     return jsonify({"ok": True, "message": "Negative swap evaluation triggered"})
 
@@ -20927,7 +20945,7 @@ body.popout-strategy .cycle-reminder-banner,
           <input type="checkbox" id="setSwapNegativeAlertEnabled" onchange="saveSwapAlertSetting('swap_negative_alert_enabled', this.checked)">
           <span>Enable negative swap (swap charged) alerts for all accounts</span>
         </label>
-        <p style="font-size:0.78rem;color:var(--text2);margin:0 0 8px 24px;">Alerts when any account (including swap-free accounts) is being charged swap rather than paying swap (1-hour cooldown per account).</p>
+        <p style="font-size:0.78rem;color:var(--text2);margin:0 0 8px 24px;">Alerts once per account when any account (including swap-free accounts) is being charged swap rather than paying swap.</p>
         <div style="margin-left:24px;">
           <button class="btn btn-sm btn-secondary" onclick="testNegativeSwapAlert()" style="font-size:0.75rem;padding:3px 10px;">🧪 Test Negative Swap Alert</button>
         </div>

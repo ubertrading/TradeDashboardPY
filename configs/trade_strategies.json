@@ -31,6 +31,14 @@
       "denomination_source": "default",
       "equity": null,
       "group_label": ""
+    },
+    "JU2-3-B-DERIV80536168": {
+      "balance": null,
+      "conn_type": "poll",
+      "denomination": "USD",
+      "denomination_source": "default",
+      "equity": null,
+      "group_label": ""
     }
   },
   "strategies": {

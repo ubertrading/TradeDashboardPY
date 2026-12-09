@@ -548,8 +548,7 @@
   },
   "6aabd97a-9212-4896-a13f-c4ec47ac8205": {
     "_rb_exec_history": [
-      1795700418.032798,
-      1795700419.2255397
+      1796253674.328019
     ],
     "action": "monitor",
     "avoid_news": false,
@@ -2545,6 +2544,48 @@
         "ts": "2026-11-26 10:55:17",
         "ts_epoch": 1795708517.8729084,
         "verified": true
+      },
+      {
+        "account": "DEMO-MT5-52769010",
+        "external": true,
+        "lots": 0.1,
+        "price": null,
+        "ticket": 2125497489,
+        "ts": "2026-12-02 18:20:51",
+        "ts_epoch": 1796253651.2035186,
+        "verified": false
+      },
+      {
+        "account": "DEMO-MT4-1218954455",
+        "cmd_ts": 1796253651.4511316,
+        "lots": 0.1,
+        "price": 0.84885,
+        "quote_price": 0.84885,
+        "ticket": 253666646,
+        "ts": "2026-12-02 18:20:51",
+        "ts_epoch": 1796253651.7390494,
+        "verified": true
+      },
+      {
+        "account": "DEMO-MT5-52769010",
+        "external": true,
+        "lots": 0.1,
+        "price": null,
+        "ticket": 2125497685,
+        "ts": "2026-12-02 18:21:13",
+        "ts_epoch": 1796253672.9461575,
+        "verified": false
+      },
+      {
+        "account": "DEMO-MT4-1218954455",
+        "cmd_ts": 1796253674.328019,
+        "lots": 0.1,
+        "price": 0.84877,
+        "quote_price": 0.84877,
+        "ticket": 253666644,
+        "ts": "2026-12-02 18:21:14",
+        "ts_epoch": 1796253674.5549943,
+        "verified": true
       }
     ],
     "close_start_closed": {
@@ -2552,8 +2593,8 @@
       "DEMO-MT5-52769010": 43
     },
     "closed": {
-      "DEMO-MT4-1218954455": 53,
-      "DEMO-MT5-52769010": 53
+      "DEMO-MT4-1218954455": 55,
+      "DEMO-MT5-52769010": 55
     },
     "comment": "1218954455-52769010",
     "created_at": "2026-09-08 22:09:12",
@@ -4538,11 +4579,13 @@
         "ts_epoch": 1795700154.289177
       }
     ],
-    "hedge_monitor_start_ts": 1788919838.37851,
+    "hedge_mismatch_6aabd97a-9212-4896-a13f-c4ec47ac8205_DEMO-MT5-52769010": 4,
+    "hedge_monitor_start_ts": 1796253645.925763,
     "id": "6aabd97a-9212-4896-a13f-c4ec47ac8205",
+    "imbalance_rebal_ts": 1796253672.9461575,
     "imported": true,
     "last_trade_ts": {
-      "DEMO-MT4-1218954455": 1795708517.2617185,
+      "DEMO-MT4-1218954455": 1796253674.5549943,
       "DEMO-MT5-52769010": 1795708517.8729084
     },
     "lot_size": 0.1,
@@ -4588,11 +4631,11 @@
       "DEMO-MT4-1218954455": 0,
       "DEMO-MT5-52769010": 0
     },
-    "status": "paused",
+    "status": "active",
     "strategy_id": "558dadc8-2b67-4beb-b0e1-4e8ad9b28eaf",
     "total_positions": 60,
     "trade_pause": 0.0,
-    "updated_at": "2026-11-27 06:29:03"
+    "updated_at": "2026-12-02 18:21:14"
   },
   "86394929-80cb-45a6-b68a-ea73951cb8b9": {
     "action": "open",

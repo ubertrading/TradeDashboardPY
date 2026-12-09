@@ -1363,13 +1363,14 @@ class MT4DirectAccount:
         return positions
 
     def _confirm_closed_tickets(self, prev_tickets):
-        """Query recent MT4 order history (last 5 minutes) to verify if previously open tickets were closed on broker."""
+        """Query recent MT4 order history to verify if previously open tickets were closed on broker."""
         if not prev_tickets or not self._client or not self._connected:
             return False
         try:
-            import datetime
-            to_ts = datetime.datetime.utcnow()
-            from_ts = to_ts - datetime.timedelta(minutes=5)
+            from datetime import datetime as _dt, timedelta as _td
+            now_utc = _dt.utcnow()
+            from_ts = now_utc - _td(hours=24)
+            to_ts = now_utc + _td(hours=24)
             _heartbeat_sem.acquire()
             try:
                 with _clr_lock:
@@ -2936,23 +2937,65 @@ class MT5DirectAccount:
         self.dd["ea_heartbeats"][self.account_id] = time.time()
 
     def _confirm_closed_tickets(self, prev_tickets):
-        """Query recent MT4/MT5 order history (last 5 minutes) to verify if previously open tickets were closed on broker."""
+        """Query recent MT5 order/deal history to verify if previously open tickets were closed on broker."""
         if not prev_tickets or not self._client or not self._connected:
             return False
         try:
-            to_ts = datetime.datetime.utcnow()
-            from_ts = to_ts - datetime.timedelta(minutes=5)
-            raw_orders = list(self._client.DownloadOrderHistory(from_ts, to_ts))
-            closed_tickets = set()
-            for o in raw_orders:
-                ticket = getattr(o, 'Ticket', getattr(o, 'Order', getattr(o, 'TicketId', 0)))
-                if ticket:
-                    closed_tickets.add(ticket)
-                    closed_tickets.add(str(ticket))
-                    if str(ticket).isdigit():
-                        closed_tickets.add(int(ticket))
+            from datetime import datetime as _dt, timedelta as _td
+            now_utc = _dt.utcnow()
+            from_ts = now_utc - _td(hours=24)
+            to_ts = now_utc + _td(hours=24)
+            _heartbeat_sem.acquire()
+            try:
+                with _clr_lock:
+                    if hasattr(self._client, 'DownloadOrderHistoryTimeout'):
+                        try:
+                            self._client.DownloadOrderHistoryTimeout = 10000
+                        except Exception:
+                            pass
+                    hist = self._client.DownloadOrderHistory(from_ts, to_ts)
+                    closed_tickets = set()
+
+                    def _add_ticket(val):
+                        if not val:
+                            return
+                        closed_tickets.add(val)
+                        s = str(val)
+                        closed_tickets.add(s)
+                        if s.isdigit():
+                            closed_tickets.add(int(s))
+                        norm = _normalize_ticket(val)
+                        if norm:
+                            closed_tickets.add(norm)
+                            closed_tickets.add(str(norm))
+
+                    if hist is not None:
+                        if hasattr(hist, 'Orders') and hist.Orders:
+                            for o in hist.Orders:
+                                for attr in ('Ticket', 'Id', 'PositionId'):
+                                    _add_ticket(getattr(o, attr, 0))
+                        if hasattr(hist, 'InternalDeals') and hist.InternalDeals:
+                            for d in hist.InternalDeals:
+                                d_dir = str(getattr(d, 'Direction', '')).lower()
+                                if d_dir == 'in' or d_dir.endswith('.in'):
+                                    continue
+                                for attr in ('PositionTicket', 'TicketNumber', 'OrderTicket', 'Ticket'):
+                                    _add_ticket(getattr(d, attr, 0))
+                        if not hasattr(hist, 'Orders') and not hasattr(hist, 'InternalDeals'):
+                            for o in list(hist):
+                                for attr in ('Ticket', 'Order', 'TicketId', 'PositionId'):
+                                    _add_ticket(getattr(o, attr, 0))
+            finally:
+                _heartbeat_sem.release()
             for t in prev_tickets:
-                if t in closed_tickets or str(t) in closed_tickets or (str(t).isdigit() and int(t) in closed_tickets):
+                norm_t = _normalize_ticket(t)
+                if (
+                    t in closed_tickets
+                    or str(t) in closed_tickets
+                    or (str(t).isdigit() and int(t) in closed_tickets)
+                    or norm_t in closed_tickets
+                    or str(norm_t) in closed_tickets
+                ):
                     logger.info("[%s] _confirm_closed_tickets: confirmed ticket %s closed in history!", self.account_id, t)
                     return True
         except Exception as e:
@@ -2976,21 +3019,28 @@ class MT5DirectAccount:
                 logger.debug("[%s] MT5 _push_positions raw_types: %s -> %d tickets", self.account_id, raw_types, len(tickets))
             
             # Zero-drop debounce guard: if we previously had N positions and now see 0,
-            # require order history confirmation before accepting 0 positions.
+            # require order history confirmation (or 10 consecutive zero reads) before accepting 0 positions.
             prev_tickets = info.get("open_tickets")
+            history_confirmed_zero = None
             if prev_tickets and len(prev_tickets) > 0 and len(tickets) == 0:
-                if self._confirm_closed_tickets(prev_tickets):
+                history_confirmed_zero = self._confirm_closed_tickets(prev_tickets)
+                if history_confirmed_zero:
                     logger.info("[%s] _push_positions: closed ticket confirmed in order history — immediately confirming zero positions!", self.account_id)
-                    self._empty_reads = 3
+                    self._empty_reads = 10
                 else:
                     self._empty_reads += 1
-                    logger.warning(
-                        "[%s] _push_positions: 0 orders returned but had %d open — "
-                        "order history does not confirm closure (%d polls). "
-                        "Holding previous tickets to prevent false cascade.",
-                        self.account_id, len(prev_tickets), self._empty_reads
+                    if self._empty_reads < 10:
+                        logger.warning(
+                            "[%s] _push_positions: 0 orders returned but had %d open — "
+                            "order history does not confirm closure (%d/10 polls). "
+                            "Holding previous tickets to prevent false cascade.",
+                            self.account_id, len(prev_tickets), self._empty_reads
+                        )
+                        return
+                    logger.info(
+                        "[%s] _push_positions: 0 orders persisted over 10 polls without order history confirmation — accepting 0 positions.",
+                        self.account_id
                     )
-                    return
             else:
                 self._empty_reads = 0
 
@@ -3002,16 +3052,25 @@ class MT5DirectAccount:
                 drop_ratio = drop_count / len(prev_tickets)
                 if drop_ratio > 0.15:
                     if len(tickets) == 0:
-                        if self._confirm_closed_tickets(prev_tickets):
+                        confirmed = (
+                            history_confirmed_zero
+                            if history_confirmed_zero is not None
+                            else self._confirm_closed_tickets(prev_tickets)
+                        )
+                        if confirmed:
                             logger.info("[%s] _push_positions: zero positions confirmed via order history — bypassing drop guard", self.account_id)
+                        elif self._empty_reads >= 10:
+                            logger.info("[%s] _push_positions: zero positions already confirmed over %d polls — bypassing drop guard", self.account_id, self._empty_reads)
                         else:
                             self._partial_read_count += 1
-                            logger.warning(
-                                "[%s] _push_positions: zero positions without order history confirmation — "
-                                "holding drop guard (poll %d) to prevent false liquidation.",
-                                self.account_id, self._partial_read_count
-                            )
-                            return
+                            if self._partial_read_count < 10:
+                                logger.warning(
+                                    "[%s] _push_positions: zero positions without order history confirmation — "
+                                    "holding drop guard (poll %d/10) to prevent false liquidation.",
+                                    self.account_id, self._partial_read_count
+                                )
+                                return
+                            logger.info("[%s] _push_positions: zero positions persisted over 10 polls — accepting 0 positions", self.account_id)
                     else:
                         self._partial_read_count += 1
                         if self._partial_read_count < 3:
