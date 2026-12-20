@@ -1406,6 +1406,332 @@ class IForexAccount:
         except Exception:
             pass
 
+    @staticmethod
+    def _parse_iforex_num(val: Any, default: float = 0.0) -> float:
+        """Parse an iFOREX formatted number string (e.g. '84,923.00', '-560.84') to float."""
+        if val is None or val == "":
+            return default
+        try:
+            return float(str(val).replace(",", "").strip())
+        except (ValueError, TypeError):
+            return default
+
+    @staticmethod
+    def _format_utc_mt_time(epoch: Optional[float], fallback: str = "") -> str:
+        """Format a UTC epoch as 'YYYY.MM.DD HH:MM:SS' for consistent statement/history sorting."""
+        if epoch is None:
+            return fallback
+        try:
+            return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y.%m.%d %H:%M:%S")
+        except Exception:
+            return fallback
+
+    def _http_get_json_with_refresh(self, url: str, params: Optional[Dict[str, Any]] = None,
+                                    timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+        """Perform an authenticated GET expecting JSON, refreshing security token once on 401/403."""
+        for attempt in range(2):
+            resp = self.session.get(url, params=params, timeout=timeout)
+            if resp.status_code == 200:
+                if "login" in str(resp.url).lower():
+                    return None
+                try:
+                    data = resp.json()
+                except Exception:
+                    return None
+                if isinstance(data, dict):
+                    return data
+                return None
+            if resp.status_code in (401, 403, 503) and attempt == 0:
+                if self.refresh_security_token_http():
+                    continue
+                break
+            break
+        return None
+
+    def get_deal_history(self, from_ts: float, to_ts: float, fee_keywords=None,
+                         exclude_balance: bool = True, comment_filters=None,
+                         timeout: float = 15.0, **kwargs) -> Optional[Dict[str, Any]]:
+        """Retrieve closed deal and accounting history from iFOREX WebPL4 and compute PnL totals.
+
+        Queries:
+          - GET /api/closeddeals/LoadOrderedClosedDealSummary (newest-first closed trades)
+          - GET /api/accountingactions/GetData (deposits, withdrawals, fees/financing)
+
+        Returns:
+            dict matching the connector interface:
+            {pnl, swap, fees, deal_count, by_symbol, deals}, or None on failure.
+        """
+        if not self.connected and self._last_401_ts > 0 and (time.time() - self._last_401_ts) < 15:
+            logger.warning("[%s] get_deal_history: not connected", self.account_id)
+            return None
+
+        if fee_keywords is None:
+            fee_keywords = []
+        f_ts = float(from_ts or 0)
+        t_ts = float(to_ts) if to_ts and float(to_ts) > 0 else time.time()
+
+        if comment_filters:
+            logger.info("[%s] iFOREX get_deal_history: ignoring comment_filters=%s (iFOREX does not store trade comments)",
+                        self.account_id, comment_filters)
+
+        total_pnl = 0.0
+        total_swap = 0.0
+        total_fees = 0.0
+        total_balance_ops = 0.0
+        deal_count = 0
+        by_symbol: Dict[str, Dict[str, Any]] = {}
+        deals_list: List[Dict[str, Any]] = []
+        seen_tickets = set()
+
+        # ── 1. Fetch closed trades from LoadOrderedClosedDealSummary ─────────
+        closed_url = f"{self.base_url}/api/closeddeals/LoadOrderedClosedDealSummary"
+        page = 1
+        page_size = 100
+        fetched_total = 0
+
+        try:
+            while page <= 100:
+                data = self._http_get_json_with_refresh(
+                    closed_url, params={"page": page, "pageSize": page_size}, timeout=timeout
+                )
+                if not data or data.get("status") != "Success":
+                    if page == 1:
+                        logger.warning("[%s] get_deal_history: LoadOrderedClosedDealSummary failed or returned invalid status: %s",
+                                       self.account_id, data.get("status") if isinstance(data, dict) else None)
+                        return None
+                    break
+
+                rows = data.get("closedDealSummary") or []
+                total_items = int(data.get("totalItems") or 0)
+                if not rows:
+                    break
+
+                fetched_total += len(rows)
+                page_epochs = []
+
+                for row in rows:
+                    if not isinstance(row, (list, tuple)) or len(row) < 18:
+                        continue
+
+                    ticket = str(row[1] or row[0] or "").strip()
+                    if not ticket or ticket in seen_tickets:
+                        continue
+                    seen_tickets.add(ticket)
+
+                    close_raw = str(row[8] or "").strip() if len(row) > 8 else ""
+                    close_epoch = _parse_iforex_epoch(close_raw)
+                    if close_epoch is not None:
+                        page_epochs.append(close_epoch)
+                        if close_epoch < f_ts or close_epoch > t_ts:
+                            continue
+
+                    open_raw = str(row[20] or "").strip() if len(row) > 20 else ""
+                    open_epoch = _parse_iforex_epoch(open_raw)
+
+                    inst_id = row[2] if len(row) > 2 else None
+                    raw_sym = str(row[10] or "").strip() if len(row) > 10 else ""
+                    if not raw_sym and inst_id is not None:
+                        try:
+                            raw_sym = REVERSE_INSTRUMENT_MAP.get(int(inst_id), "")
+                        except (ValueError, TypeError):
+                            raw_sym = ""
+                    sym = raw_sym.upper().replace("/", "").replace(" ", "").strip()
+
+                    amount_val = self._parse_iforex_num(row[4] if len(row) > 4 and row[4] is not None else (row[24] if len(row) > 24 else 0))
+                    lots = notional_to_lots(sym, amount_val)
+
+                    dir_code = row[5] if len(row) > 5 else None
+                    otype = "buy" if str(dir_code) == "1" else "sell"
+
+                    open_price = self._parse_iforex_num(row[15] if len(row) > 15 else 0)
+                    close_price = self._parse_iforex_num(row[16] if len(row) > 16 else 0)
+                    profit = self._parse_iforex_num(row[17] if len(row) > 17 else 0)
+
+                    total_pnl += profit
+                    deal_count += 1
+
+                    if sym:
+                        entry = by_symbol.setdefault(sym, {"pnl": 0.0, "swap": 0.0, "fees": 0.0, "lots": 0.0, "count": 0})
+                        entry["pnl"] += profit
+                        entry["lots"] += lots
+                        entry["count"] += 1
+
+                    deals_list.append({
+                        "ticket": ticket,
+                        "symbol": sym,
+                        "type": otype,
+                        "lots": round(lots, 2),
+                        "open_price": open_price,
+                        "close_price": close_price,
+                        "open_time": self._format_utc_mt_time(open_epoch, open_raw),
+                        "close_time": self._format_utc_mt_time(close_epoch, close_raw),
+                        "open_epoch": open_epoch,
+                        "close_epoch": close_epoch,
+                        "profit": round(profit, 2),
+                        "swap": 0.0,
+                        "commission": 0.0,
+                        "taxes": 0.0,
+                        "comment": "",
+                        "sl": 0.0,
+                        "tp": 0.0,
+                        "is_fee": False,
+                        "fee_type": "trade",
+                    })
+
+                if total_items > 0 and fetched_total >= total_items:
+                    break
+                if f_ts > 0 and page_epochs and max(page_epochs) < (f_ts - 86400):
+                    break
+                page += 1
+        except Exception as e:
+            logger.error("[%s] get_deal_history closed deals error: %s", self.account_id, e)
+            return None
+
+        # ── 2. Fetch non-trade fees & balance actions from accountingactions ─
+        fee_kw_upper = [str(kw).upper().strip() for kw in fee_keywords if str(kw).strip()]
+        for bkw in ("FEE", "STORAGE FEE", "HOLDING FEE", "OVERNIGHT", "FINANCING", "ROLLOVER", "COMMISSION", "CHARGE"):
+            if bkw not in fee_kw_upper:
+                fee_kw_upper.append(bkw)
+
+        actions_url = f"{self.base_url}/api/accountingactions/GetData"
+        act_page = 1
+        act_fetched = 0
+        seen_actions = set()
+        try:
+            while act_page <= 100:
+                adata = self._http_get_json_with_refresh(
+                    actions_url, params={"page": act_page, "pageSize": page_size}, timeout=timeout
+                )
+                if not adata or adata.get("status") != "Success":
+                    break
+                actions = adata.get("actions") or []
+                act_total = int(adata.get("totalItems") or 0)
+                if not actions:
+                    break
+
+                act_fetched += len(actions)
+                act_epochs = []
+
+                for act in actions:
+                    if not isinstance(act, (list, tuple)) or len(act) < 8:
+                        continue
+                    act_id = str(act[0] or "").strip()
+                    if not act_id or act_id in seen_actions:
+                        continue
+                    seen_actions.add(act_id)
+
+                    type_code = act[1]
+                    act_time_raw = str(act[3] or "").strip()
+                    act_epoch = _parse_iforex_epoch(act_time_raw)
+                    if act_epoch is not None:
+                        act_epochs.append(act_epoch)
+                        if act_epoch < f_ts or act_epoch > t_ts:
+                            continue
+
+                    related_ticket = str(act[6] or "0").strip()
+                    # type_code == 3 (or non-zero related trade ticket) represents closed-deal PnL
+                    # already accounted for in closedDealSummary above.
+                    if str(type_code) == "3" or (related_ticket and related_ticket != "0"):
+                        continue
+
+                    credit = self._parse_iforex_num(act[4])
+                    debit = self._parse_iforex_num(act[5])
+                    net_amt = round(credit - debit, 2)
+                    comment = str(act[7] or "").strip()
+                    comment_upper = comment.upper()
+
+                    is_transfer = (str(type_code) in ("1", "2") or
+                                   any(tk in comment_upper for tk in (
+                                       "WIRE TRANSFER", "DEPOSIT", "WITHDRAW",
+                                       "BANK", "CARD", "TRANSFER", "BONUS", "ADJUSTMENT"
+                                   )))
+                    is_fee = (not is_transfer) and any(kw in comment_upper for kw in fee_kw_upper)
+
+                    fmt_time = self._format_utc_mt_time(act_epoch, act_time_raw)
+                    if is_fee:
+                        total_fees += net_amt
+                        deal_count += 1
+                        deals_list.append({
+                            "ticket": act_id,
+                            "symbol": "FEES",
+                            "type": "fee",
+                            "lots": 0.0,
+                            "open_price": 0.0,
+                            "close_price": 0.0,
+                            "open_time": fmt_time,
+                            "close_time": fmt_time,
+                            "open_epoch": act_epoch,
+                            "close_epoch": act_epoch,
+                            "profit": net_amt,
+                            "swap": 0.0,
+                            "commission": 0.0,
+                            "taxes": 0.0,
+                            "comment": comment,
+                            "sl": 0.0,
+                            "tp": 0.0,
+                            "is_fee": True,
+                            "fee_type": "fee",
+                        })
+                    elif not exclude_balance:
+                        total_balance_ops += net_amt
+                        deals_list.append({
+                            "ticket": act_id,
+                            "symbol": "",
+                            "type": "balance",
+                            "lots": 0.0,
+                            "open_price": 0.0,
+                            "close_price": 0.0,
+                            "open_time": fmt_time,
+                            "close_time": fmt_time,
+                            "open_epoch": act_epoch,
+                            "close_epoch": act_epoch,
+                            "profit": net_amt,
+                            "swap": 0.0,
+                            "commission": 0.0,
+                            "taxes": 0.0,
+                            "comment": comment,
+                            "sl": 0.0,
+                            "tp": 0.0,
+                            "is_fee": False,
+                            "fee_type": "balance",
+                        })
+
+                if act_total > 0 and act_fetched >= act_total:
+                    break
+                if f_ts > 0 and act_epochs and max(act_epochs) < (f_ts - 86400):
+                    break
+                act_page += 1
+        except Exception as e:
+            logger.warning("[%s] get_deal_history accountingactions warning (non-fatal): %s", self.account_id, e)
+
+        by_symbol_final = {}
+        for sym, v in by_symbol.items():
+            hedge_lots = round(v["lots"] / 2.0, 2)
+            sym_net = round(v["pnl"] + v.get("swap", 0.0) + v.get("fees", 0.0), 2)
+            by_symbol_final[sym] = {
+                "pnl": round(v["pnl"], 2),
+                "swap": round(v.get("swap", 0.0), 2),
+                "fees": round(v.get("fees", 0.0), 2),
+                "count": v.get("count", 0),
+                "lots": round(v["lots"], 2),
+                "net_pnl": sym_net,
+                "hedge_lots": hedge_lots,
+                "pnl_per_lot": round(sym_net / hedge_lots, 2) if hedge_lots > 0 else 0.0,
+            }
+
+        result = {
+            "pnl": round(total_pnl, 2),
+            "swap": round(total_swap, 2),
+            "fees": round(total_fees, 2),
+            "balance_ops": round(total_balance_ops, 2),
+            "deal_count": deal_count,
+            "by_symbol": by_symbol_final,
+            "deals": deals_list,
+        }
+        logger.info("[%s] iFOREX deal history: %d closed deals → pnl=%.2f swap=%.2f fees=%.2f pairs=%d",
+                    self.account_id, deal_count, result["pnl"], result["swap"], result["fees"], len(by_symbol_final))
+        return result
+
     def _update_ea_account_info(self, active_pairs: Optional[set] = None):
         """Update ea_account_info with current positions, balance, equity, and quotes."""
         if "ea_account_info" not in self.dd:
@@ -1992,18 +2318,6 @@ class IForexAccountManager:
                                         in_flight.pop((sid_, aid_), None)
                                         return
 
-                                    # Remove from _open_orders and ea_account_info immediately
-                                    with acct_._lock:
-                                        acct_._open_orders = [o for o in acct_._open_orders if str(o.get("Ticket")) != str(ticket)]
-                                        if "ea_account_info" in acct_.dd:
-                                            info = acct_.dd["ea_account_info"].setdefault(aid_, {})
-                                            tks = [str(t) for t in (info.get("open_tickets") or []) if str(t) != str(ticket)]
-                                            info["open_tickets"] = tks
-                                            info["positions"] = len(tks)
-                                            info["position_details"] = [p for p in (info.get("position_details") or []) if str(p.get("ticket")) != str(ticket)]
-                                            info["last_update"] = time.time()
-                                    acct_._save_open_orders()
-
                                     # Extract executed rate from iFOREX CloseDeals response
                                     exec_price = close_rate
                                     res_data = close_res.get("data")
@@ -2020,11 +2334,26 @@ class IForexAccountManager:
                                             except Exception:
                                                 pass
 
+                                    # Report close FIRST so cycle_progress.phase flips to "open"
+                                    # before ea_account_info["open_tickets"] drops below the paired count.
                                     if report:
                                         report({"session_id": sid_, "account": aid_, "status": status,
                                                 "ticket": str(ticket), "fill_price": exec_price,
                                                 "quote_price": market_rate, "lots": ls_,
                                                 "already_closed": close_res.get("already_closed", False)})
+
+                                    # Remove from _open_orders and ea_account_info immediately
+                                    with acct_._lock:
+                                        acct_._open_orders = [o for o in acct_._open_orders if str(o.get("Ticket")) != str(ticket)]
+                                        if "ea_account_info" in acct_.dd:
+                                            info = acct_.dd["ea_account_info"].setdefault(aid_, {})
+                                            tks = [str(t) for t in (info.get("open_tickets") or []) if str(t) != str(ticket)]
+                                            info["open_tickets"] = tks
+                                            info["positions"] = len(tks)
+                                            info["position_details"] = [p for p in (info.get("position_details") or []) if str(p.get("ticket")) != str(ticket)]
+                                            info["pos_details"] = [o for o in (info.get("pos_details") or []) if str(o.get("Ticket") or o.get("ticket")) != str(ticket)]
+                                            info["last_update"] = time.time()
+                                    acct_._save_open_orders()
                                 else:
                                     logger.error("[%s] iFOREX close_order failed: %s", aid_, close_res)
                                     if report:
@@ -2100,6 +2429,10 @@ class IForexAccountManager:
                                                     "open_time": datetime.fromtimestamp(now_fill_epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                                                 })
                                                 info["position_details"] = pos_list
+                                                raw_list = list(info.get("pos_details") or [])
+                                                if not any(str(o.get("Ticket") or o.get("ticket")) == str(ticket) for o in raw_list):
+                                                    raw_list.append(new_order_entry)
+                                                    info["pos_details"] = raw_list
                                             info["last_update"] = now_fill_epoch
                                     acct_._save_open_orders()
 

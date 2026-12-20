@@ -51,10 +51,11 @@
   "margin_alert_thresholds": {
     "DEMO-CT-OPENAPI-9040256": 80.0
   },
-  "nop_fm_alert_peak_throttle_sec": 0,
-  "nop_fm_alert_threshold": 100,
-  "nop_fm_alert_thresholds": {},
-  "nop_fm_alert_throttle_sec": 900,
+  "margin_level_alert_only_peak": false,
+  "margin_level_alert_peak_throttle_sec": 0,
+  "margin_level_alert_threshold": 120,
+  "margin_level_alert_thresholds": {},
+  "margin_level_alert_throttle_sec": 900,
   "position_change_alert": true,
   "position_change_closed": true,
   "position_change_email": true,

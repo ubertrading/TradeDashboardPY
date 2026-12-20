@@ -5959,10 +5959,11 @@ _DEFAULT_SETTINGS = {
     "stats_log_accounts": [],     # accounts opted in for market stats CSV logging
     "margin_alert_threshold": 85,  # global default margin use % to trigger alert
     "margin_alert_thresholds": {},  # account_name -> per-account override (%)
-    "nop_fm_alert_threshold": 100,
-    "nop_fm_alert_throttle_sec": 900,
-    "nop_fm_alert_peak_throttle_sec": 0,
-    "nop_fm_alert_thresholds": {},
+    "margin_level_alert_threshold": 120,  # global default margin level % (alert when <= threshold)
+    "margin_level_alert_throttle_sec": 900,
+    "margin_level_alert_peak_throttle_sec": 0,
+    "margin_level_alert_only_peak": False,
+    "margin_level_alert_thresholds": {},  # account_name -> per-account override (%)
     "position_change_alert": False,  # alert when position count decreases (closures)
     "position_change_opened": True,
     "position_change_closed": True,
@@ -6026,6 +6027,14 @@ def _load_settings():
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                for _legacy_key in (
+                    "nop_fm_alert_threshold",
+                    "nop_fm_alert_throttle_sec",
+                    "nop_fm_alert_peak_throttle_sec",
+                    "nop_fm_alert_only_peak",
+                    "nop_fm_alert_thresholds",
+                ):
+                    data.pop(_legacy_key, None)
                 dashboard_settings = data
                 for k, v in _DEFAULT_SETTINGS.items():
                     dashboard_settings.setdefault(k, v)
@@ -6551,8 +6560,7 @@ def _send_fee_alert(account, fee_entry):
             f"Balance: {fee_entry.get('balance_before', 0):.2f} → {fee_entry.get('balance_after', 0):.2f}\n"
             f"Time: {fee_entry.get('ts', '')}{comment_str}")
     tg_msg = (f"<b>⚠️ {title}</b>\n"
-              f"Account: <code>{account}</code>{sym_str}\n"
-              f"Group: {grp}\n"
+              f"<code>{account}</code>{sym_str}\n\n"
               f"{amt_block_tg}\n"
               f"Balance: {fee_entry.get('balance_before', 0):.2f} → {fee_entry.get('balance_after', 0):.2f}\n"
               f"Time: {fee_entry.get('ts', '')}{tg_comment_str}")
@@ -6588,9 +6596,8 @@ def _send_balance_change_alert(account, change_entry):
             f"Balance: {change_entry.get('balance_before', 0):.2f} → {change_entry.get('balance_after', 0):.2f}\n"
             f"Time: {change_entry.get('ts', '')}{comment_str}")
     tg_msg = (f"<b>ℹ️ Balance Change Alert</b>\n"
-              f"Account: <code>{account}</code>\n"
+              f"<code>{account}</code>\n\n"
               f"Type: <b>{direction}</b>\n"
-              f"Group: {grp}\n"
               f"Amount: <b>{delta:+.2f}</b>\n"
               f"Balance: {change_entry.get('balance_before', 0):.2f} → {change_entry.get('balance_after', 0):.2f}\n"
               f"Time: {change_entry.get('ts', '')}{tg_comment_str}")
@@ -6680,148 +6687,10 @@ def _get_stop_out_frac(account_id):
         return 0.50
 
 
-# ─── NOP/FM Alert ────────────────────────────────────────────────────────────
-_nop_fm_alert_cooldowns = {}      # account -> last alert timestamp
-_nop_fm_alert_max_triggered = {}  # account -> NOP/FM value at the time of the last sent alert
-_nop_fm_running_peak = {}         # account -> highest NOP/FM seen (above threshold) since positions opened
+# ─── Margin Rebalance Helper ─────────────────────────────────────────────────
 
-def _send_nop_fm_alert(account, nop_fm, threshold, equity, notional):
-    """Send NOP/FM alert via enabled channels (in background)."""
-    grp = ""
-    if manual_accounts.get(account):
-        grp = manual_accounts[account].get("group_label", "")
-    elif fix_manager and fix_manager.accounts.get(account):
-        grp = fix_manager.accounts[account].config.get("group_label", "")
-
-    subject = f"⚠️ NOP/FM Alert: {account}"
-    val_str = "MAX" if nop_fm == float('inf') else f"{nop_fm:,.2f}x"
-    body = (f"NOP/FM alert on account {account}\n"
-            f"Group: {grp}\n"
-            f"NOP/FM: {val_str} (threshold: {threshold}x)\n"
-            f"Equity: {equity:,.2f}\n"
-            f"Notional Volume: {notional:,.2f}")
-    tg_msg = (f"<b>⚠️ NOP/FM Alert</b>\n"
-              f"Account: <code>{account}</code>\n"
-              f"Group: {grp}\n"
-              f"NOP/FM: <b>{val_str}</b> (threshold: {threshold}x)\n"
-              f"Equity: {equity:,.2f}\n"
-              f"Notional Volume: {notional:,.2f}")
-
-    def _send():
-        ok_e, err_e = _send_email(subject, body, account_id=account)
-        ok_t, err_t = _send_telegram(tg_msg, account_id=account)
-        if ok_e:
-            app.logger.info("[NOP/FM-ALERT] Email sent for %s (%s)", account, val_str)
-        if ok_t:
-            app.logger.info("[NOP/FM-ALERT] Telegram sent for %s (%s)", account, val_str)
-        if not ok_e and not ok_t and (dashboard_settings.get("email", {}).get("enabled") or
-                                       dashboard_settings.get("telegram", {}).get("enabled")):
-            app.logger.warning("[NOP/FM-ALERT] Failed to send for %s: email=%s, tg=%s",
-                               account, err_e, err_t)
-    threading.Thread(target=_send, daemon=True, name=f"NopFmAlert-{account}").start()
-
-def _check_nop_fm_alerts(all_accounts_info):
-    """Check NOP/FM ratio across all accounts and send alerts if threshold exceeded."""
-    global_threshold = dashboard_settings.get("nop_fm_alert_threshold", 100)
-    global_throttle = dashboard_settings.get("nop_fm_alert_throttle_sec", 900)
-    per_account = dashboard_settings.get("nop_fm_alert_thresholds", {})
-    now = time.time()
-
-    for acct_id, info in all_accounts_info.items():
-        try:
-            if info.get("_positions_desync"):
-                continue
-            equity = info.get("equity")
-            margin = info.get("margin") or info.get("margin_used")
-            lots = info.get("total_lots")
-            if equity is None or margin is None or lots is None:
-                continue
-            
-            notional = abs(float(lots)) * 100000
-            if notional <= 0:
-                # No open positions — reset all tracking for this account
-                _nop_fm_alert_max_triggered.pop(acct_id, None)
-                _nop_fm_running_peak.pop(acct_id, None)
-                continue
-
-            fm = float(equity) - float(margin)
-            if fm <= 0:
-                nop_fm = float('inf') # MAX
-            else:
-                nop_fm = notional / fm
-
-            # Get threshold: per-account override or global default
-            threshold = per_account.get(acct_id)
-            if threshold is None or threshold == "" or threshold == 0:
-                threshold = global_threshold
-            threshold = float(threshold)
-            if threshold <= 0:
-                continue  # disabled for this account
-
-            if nop_fm < threshold:
-                # Below threshold — do NOT wipe the running peak; a momentary dip should
-                # not allow the next tick to be treated as a "new worst-case".
-                # Only reset the last-alert record so that IF the cooldown expires and
-                # value rises again, only a new-peak triggers (not the throttle).
-                pass
-            else:
-                # Accumulate the running peak regardless of whether we alert
-                running_peak = _nop_fm_running_peak.get(acct_id, 0)
-                if nop_fm > running_peak:
-                    _nop_fm_running_peak[acct_id] = nop_fm
-                    running_peak = nop_fm
-
-                last_alert = _nop_fm_alert_cooldowns.get(acct_id, 0)
-                last_alerted_peak = _nop_fm_alert_max_triggered.get(acct_id, 0)
-                only_on_peak = dashboard_settings.get("nop_fm_alert_only_peak", False)
-
-                peak_throttle = dashboard_settings.get("nop_fm_alert_peak_throttle_sec", 0)
-
-                time_passed_global = (now - last_alert) >= float(global_throttle)
-                time_passed_peak = (now - last_alert) >= float(peak_throttle)
-
-                # "Worsened" means current value exceeds the running all-time peak
-                # (i.e. we just set a new high-water mark above threshold)
-                situation_worsened = nop_fm > last_alerted_peak
-
-                trigger = False
-                if situation_worsened:
-                    # If peak is breached, use the dedicated peak throttle
-                    if time_passed_peak:
-                        trigger = True
-                else:
-                    # Peak not breached.
-                    if not only_on_peak:
-                        # If periodic reminders are allowed, use global throttle
-                        if time_passed_global:
-                            trigger = True
-
-                if trigger:
-                    _nop_fm_alert_cooldowns[acct_id] = now
-                    _nop_fm_alert_max_triggered[acct_id] = nop_fm
-                    _send_nop_fm_alert(acct_id, nop_fm, threshold, float(equity), notional)
-        except Exception:
-            pass
-
-# ─── Margin Use Alert ────────────────────────────────────────────────────────
-_margin_alert_cooldowns = {}  # account -> last alert timestamp
-
-def _send_margin_alert(account, margin_pct, threshold, equity, margin_used,
-                       all_accounts_info=None):
-    """Send margin use alert via enabled channels (in background).
-    all_accounts_info: optional dict used as fallback when the fund-distribution
-    cache doesn't yet contain this account (e.g. alert fires before first poll).
-    """
-    grp = ""
-    if manual_accounts.get(account):
-        grp = manual_accounts[account].get("group_label", "")
-    elif fix_manager and fix_manager.accounts.get(account):
-        grp = fix_manager.accounts[account].config.get("group_label", "")
-
-    # ── Rebalance / SHIFT section ──────────────────────────────────────────
-    # Pull the SHIFT (suggested_transfer) for this account and its group siblings.
-    # Prefer the hourly cache; fall back to an on-demand calculation when the
-    # cache is empty or doesn't contain this account yet.
+def _build_margin_rebalance_section(account, all_accounts_info=None, log_prefix="[MARGIN-ALERT]"):
+    """Build (rebalance_body, rebalance_tg) strings for margin alert notifications."""
     rebalance_body = ""
     rebalance_tg = ""
     try:
@@ -6830,8 +6699,8 @@ def _send_margin_alert(account, margin_pct, threshold, equity, margin_used,
             # Cache miss — compute now from the live account snapshot
             if all_accounts_info:
                 fund_dist = _calculate_optimal_fund_distributions(all_accounts_info)
-                app.logger.info("[MARGIN-ALERT] Fund dist computed on-demand for %s: %s",
-                                account, fund_dist)
+                app.logger.info("%s Fund dist computed on-demand for %s: %s",
+                                log_prefix, account, fund_dist)
             else:
                 fund_dist = {}
         dist = fund_dist.get(account)
@@ -6853,8 +6722,9 @@ def _send_margin_alert(account, margin_pct, threshold, equity, margin_used,
                 )
 
             # Collect all accounts in the same group for the rebalance table
+            dist_source = fund_dist if fund_dist else _cached_fund_distributions
             group_members = [
-                (aid, d) for aid, d in _cached_fund_distributions.items()
+                (aid, d) for aid, d in dist_source.items()
                 if d.get("group_id") == group_id
             ]
             # Sort: Side A first, then B; within side by account name
@@ -6881,8 +6751,147 @@ def _send_margin_alert(account, margin_pct, threshold, equity, margin_used,
                         f"shift {shift_str}  →  opt eq {opt_str}{bold_close}"
                     )
     except Exception as _enrich_err:
-        app.logger.warning("[MARGIN-ALERT] Rebalance enrichment failed for %s: %s",
-                           account, _enrich_err)
+        app.logger.warning("%s Rebalance enrichment failed for %s: %s",
+                           log_prefix, account, _enrich_err)
+    return rebalance_body, rebalance_tg
+
+
+# ─── Margin Level Alert ──────────────────────────────────────────────────────
+_margin_level_alert_cooldowns = {}      # account -> last alert timestamp
+_margin_level_alert_min_triggered = {}  # account -> lowest Margin Level % at the time of the last sent alert
+_margin_level_running_trough = {}       # account -> lowest Margin Level % seen (at/below threshold) while margin > 0
+
+def _send_margin_level_alert(account, margin_level, threshold, equity, margin_used,
+                             all_accounts_info=None):
+    """Send Margin Level alert via enabled channels (in background)."""
+    grp = ""
+    if manual_accounts.get(account):
+        grp = manual_accounts[account].get("group_label", "")
+    elif fix_manager and fix_manager.accounts.get(account):
+        grp = fix_manager.accounts[account].config.get("group_label", "")
+
+    rebalance_body, rebalance_tg = _build_margin_rebalance_section(
+        account, all_accounts_info=all_accounts_info, log_prefix="[MARGIN-LEVEL-ALERT]"
+    )
+
+    subject = f"⚠️ Margin Level Alert: {account}"
+    body = (f"Margin level alert on account {account}\n"
+            f"Group: {grp}\n"
+            f"Margin Level: {margin_level:.1f}% (threshold: {threshold:.1f}%)\n"
+            f"Equity: {equity:,.2f}\n"
+            f"Margin Used: {margin_used:,.2f}"
+            f"{rebalance_body}")
+    tg_msg = (f"<b>⚠️ Margin Level Alert</b>\n"
+              f"<code>{account}</code>\n\n"
+              f"Margin Level: <b>{margin_level:.1f}%</b> (threshold: {threshold:.1f}%)\n"
+              f"Equity: {equity:,.2f}\n"
+              f"Margin Used: {margin_used:,.2f}"
+              f"{rebalance_tg}")
+
+    def _send():
+        ok_e, err_e = _send_email(subject, body, account_id=account)
+        ok_t, err_t = _send_telegram(tg_msg, account_id=account)
+        if ok_e:
+            app.logger.info("[MARGIN-LEVEL-ALERT] Email sent for %s (%.1f%%)", account, margin_level)
+        if ok_t:
+            app.logger.info("[MARGIN-LEVEL-ALERT] Telegram sent for %s (%.1f%%)", account, margin_level)
+        if not ok_e and not ok_t and (dashboard_settings.get("email", {}).get("enabled") or
+                                       dashboard_settings.get("telegram", {}).get("enabled")):
+            app.logger.warning("[MARGIN-LEVEL-ALERT] Failed to send for %s: email=%s, tg=%s",
+                               account, err_e, err_t)
+    threading.Thread(target=_send, daemon=True, name=f"MarginLevelAlert-{account}").start()
+
+def _check_margin_level_alerts(all_accounts_info):
+    """Check Margin Level % (equity / margin * 100) across all accounts and alert if at or below threshold."""
+    global_threshold = dashboard_settings.get("margin_level_alert_threshold", 120)
+    global_throttle = dashboard_settings.get("margin_level_alert_throttle_sec", 900)
+    per_account = dashboard_settings.get("margin_level_alert_thresholds", {})
+    now = time.time()
+
+    for acct_id, info in all_accounts_info.items():
+        try:
+            if info.get("_positions_desync"):
+                continue
+            equity = info.get("equity")
+            margin = info.get("margin")
+            if margin is None:
+                margin = info.get("margin_used")
+            if equity is None or margin is None:
+                continue
+
+            margin_f = float(margin)
+            equity_f = float(equity)
+            if margin_f <= 0:
+                # No margin used (no open positions) — reset tracking for this account
+                _margin_level_alert_min_triggered.pop(acct_id, None)
+                _margin_level_running_trough.pop(acct_id, None)
+                continue
+
+            margin_level = (equity_f / margin_f) * 100.0
+
+            # Get threshold: per-account override or global default
+            threshold = per_account.get(acct_id)
+            if threshold is None or threshold == "" or threshold == 0:
+                threshold = global_threshold
+            threshold = float(threshold)
+            if threshold <= 0:
+                continue  # disabled for this account
+
+            if margin_level > threshold:
+                # Above threshold — keep running trough so a brief bounce doesn't reset worst-case tracking
+                pass
+            else:
+                running_trough = _margin_level_running_trough.get(acct_id)
+                if running_trough is None or margin_level < running_trough:
+                    _margin_level_running_trough[acct_id] = margin_level
+                    running_trough = margin_level
+
+                last_alert = _margin_level_alert_cooldowns.get(acct_id, 0)
+                last_alerted_min = _margin_level_alert_min_triggered.get(acct_id)
+                only_on_peak = dashboard_settings.get("margin_level_alert_only_peak", False)
+                peak_throttle = dashboard_settings.get("margin_level_alert_peak_throttle_sec", 0)
+
+                time_passed_global = (now - last_alert) >= float(global_throttle)
+                time_passed_peak = (now - last_alert) >= float(peak_throttle)
+
+                # "Worsened" means Margin Level dropped below the previous alerted worst level
+                situation_worsened = (last_alerted_min is None) or (margin_level < last_alerted_min)
+
+                trigger = False
+                if situation_worsened:
+                    if time_passed_peak:
+                        trigger = True
+                else:
+                    if not only_on_peak and time_passed_global:
+                        trigger = True
+
+                if trigger:
+                    _margin_level_alert_cooldowns[acct_id] = now
+                    _margin_level_alert_min_triggered[acct_id] = margin_level
+                    _send_margin_level_alert(acct_id, margin_level, threshold, equity_f, margin_f,
+                                             all_accounts_info=all_accounts_info)
+        except Exception:
+            pass
+
+# ─── Margin Use Alert ────────────────────────────────────────────────────────
+_margin_alert_cooldowns = {}  # account -> last alert timestamp
+
+def _send_margin_alert(account, margin_pct, threshold, equity, margin_used,
+                       all_accounts_info=None):
+    """Send margin use alert via enabled channels (in background).
+    all_accounts_info: optional dict used as fallback when the fund-distribution
+    cache doesn't yet contain this account (e.g. alert fires before first poll).
+    """
+    grp = ""
+    if manual_accounts.get(account):
+        grp = manual_accounts[account].get("group_label", "")
+    elif fix_manager and fix_manager.accounts.get(account):
+        grp = fix_manager.accounts[account].config.get("group_label", "")
+
+    # ── Rebalance / SHIFT section ──────────────────────────────────────────
+    rebalance_body, rebalance_tg = _build_margin_rebalance_section(
+        account, all_accounts_info=all_accounts_info, log_prefix="[MARGIN-ALERT]"
+    )
 
     subject = f"\u26a0\ufe0f Margin Alert: {account}"
     body = (f"Margin use alert on account {account}\n"
@@ -6892,8 +6901,7 @@ def _send_margin_alert(account, margin_pct, threshold, equity, margin_used,
             f"Margin Used: {margin_used:,.2f}"
             f"{rebalance_body}")
     tg_msg = (f"<b>\u26a0\ufe0f Margin Alert</b>\n"
-              f"Account: <code>{account}</code>\n"
-              f"Group: {grp}\n"
+              f"<code>{account}</code>\n\n"
               f"Margin Use: <b>{margin_pct:.1f}%</b> (threshold: {threshold}%)\n"
               f"Equity: {equity:,.2f}\n"
               f"Margin Used: {margin_used:,.2f}"
@@ -7608,8 +7616,7 @@ def _run_negative_swap_alert_check():
                 f"{note_plain}")
 
         tg_msg = (f"{header_tg}\n"
-                  f"Account: <code>{acct_disp}</code>\n"
-                  f"Group: {grp}\n"
+                  f"<code>{acct_disp}</code>\n\n"
                   f"Swap-Free: <b>{'YES' if is_swapfree else 'No'}</b>\n"
                   f"Open Positions: <b>{counted}</b>\n"
                   f"Total Swap: <b>{total_swap_str}</b>"
@@ -7899,18 +7906,40 @@ def _get_executed_open_price(account, ticket, symbol, fallback=None):
 
 
 # ─── Shared cycle state machine helpers ─────────────────────────────────────
+def _clear_cycle_state(session, preserve_summary=False):
+    """Clear active cycle tracking state so non-cycle modes cannot be hijacked."""
+    if preserve_summary:
+        progress = session.get("cycle_progress", {}) or {}
+        session["cycle_complete_ts"] = time.time()
+        session["cycle_progress"] = {
+            "cycled": progress.get("cycled", 0),
+            "total_spread_cost": progress.get("total_spread_cost", 0.0),
+            "cycle_total": progress.get("cycle_total", 0),
+            # Preserve confirmed_closed_tickets so any delayed duplicate close
+            # confirmation from the just-completed cycle is still rejected.
+            "confirmed_closed_tickets": progress.get("confirmed_closed_tickets", []),
+        }
+    else:
+        session["cycle_progress"] = {}
+    session.pop("cycle_account", None)
+
+
 def _cycle_get_account(session, account):
     """Check if account is the cycling account for this session. Returns True if yes."""
     action = session.get("action", "")
+    # Never treat an account as cycling when the session is in a non-cycle trading mode
+    # (e.g. 'close', 'open', 'close_limit', 'open_limit') or an idle 'monitor' state.
+    is_cycle_active = (
+        action.startswith("cycle_")
+        or bool(session.get("pending_mode"))
+        or (action == "monitor" and session.get("cycle_progress", {}).get("phase") == "open")
+    )
+    if not is_cycle_active:
+        return False
+
     cyc_acc = session.get("cycle_account", "")
     if cyc_acc:
-        if account == cyc_acc:
-            if (action.startswith("cycle_") or session.get("pending_mode")
-                    or session.get("cycle_progress", {}).get("phase") in ("open", "close")):
-                return True
-        return False
-    if not (action.startswith("cycle_") or session.get("pending_mode")):
-        return False
+        return account == cyc_acc
     
     # Derive from sides using side_number
     sides = session.get("sides", {})
@@ -8329,15 +8358,9 @@ def _cycle_handle_fill(session, account, data, cmd_sent_ts, session_id):
         print(f"[CYCLE] Complete on {account}: {msg}")
         # ── Purge stale cycle_progress fields that could interfere with future cycles ──
         # Keep only summary info (cycled count, spread cost, confirmed_closed_tickets for
-        # dedup) and strip all in-flight state that would block the next cycle start.
-        session["cycle_progress"] = {
-            "cycled": progress.get("cycled", 0),
-            "total_spread_cost": progress.get("total_spread_cost", 0.0),
-            "cycle_total": progress.get("cycle_total", 0),
-            # Preserve confirmed_closed_tickets so any delayed duplicate close
-            # confirmation from the just-completed cycle is still rejected.
-            "confirmed_closed_tickets": progress.get("confirmed_closed_tickets", []),
-        }
+        # dedup) and strip all in-flight state that would block the next cycle start or
+        # hijack subsequent close/open modes.
+        _clear_cycle_state(session, preserve_summary=True)
         print(f"[CYCLE] Purged stale cycle_progress in-flight state (open_dispatched, "
               f"open_fill_received, closed_ticket, etc.) for {account}")
 
@@ -9777,6 +9800,7 @@ def _run_hedge_monitor_all():
             sess_action = session.get("action", "")
             if sess_action in ("close", "close_limit"):
                 continue
+            sides = session.get("sides", {})
             # Cycle mode: allow hedge monitor ONLY when fully settled post-reopen
             # (i.e. phase=="close", no close/reopen in-flight, and not waiting for reopen fill)
             if sess_action.startswith("cycle_") or session.get("pending_mode") or session.get("cycle_progress", {}).get("phase") == "open":
@@ -10181,6 +10205,59 @@ def _run_hedge_monitor_all():
                                             finally:
                                                 if _was_locked:
                                                     lock.acquire()
+                                            # Re-validate state after releasing lock for external I/O:
+                                            # a cycle close->reopen may have completed or flipped phase while waiting.
+                                            _post_now = time.time()
+                                            _post_act = session.get("action", "")
+                                            _post_prog = session.get("cycle_progress", {})
+                                            _post_flight = any(
+                                                in_flight_commands.get((sid, a), 0) > 0 and (_post_now - in_flight_commands.get((sid, a), 0)) < 10
+                                                for a in sides
+                                            )
+                                            _post_cycle_done = session.get("cycle_complete_ts", 0)
+                                            if (
+                                                _post_act in ("close", "close_limit")
+                                                or _post_prog.get("phase") == "open"
+                                                or _post_prog.get("open_dispatched")
+                                                or _post_prog.get("close_dispatched")
+                                                or _post_prog.get("close_tp_set")
+                                                or session.get("pending_mode")
+                                                or (_post_act.startswith("cycle_") and _post_flight)
+                                                or (_post_cycle_done > 0 and (_post_now - _post_cycle_done) < 30)
+                                            ):
+                                                print(f"[HEDGE-REBAL] sid={sid[:8]}: state entered cycle/close transition during deal-history check — aborting rollback")
+                                                continue
+                                            _net_1_post = _broker_confirmed_open(accs[0])
+                                            _net_2_post = _broker_confirmed_open(accs[1])
+                                            if _net_1_post is None or _net_2_post is None or _net_1_post == _net_2_post:
+                                                print(f"[HEDGE-REBAL] sid={sid[:8]}: imbalance cleared during deal-history check ({_net_1_post} vs {_net_2_post}) — aborting rollback")
+                                                continue
+                                            # Recompute candidate_missing excluding tickets already closed/replaced during the I/O wait
+                                            _post_min_close_set = set(
+                                                _normalize_ticket(f["ticket"])
+                                                for f in session.get("close_fills", [])
+                                                if f.get("account") == min_acc
+                                            )
+                                            _post_min_replaced = set(
+                                                _normalize_ticket(f["_matched_closed"])
+                                                for f in session.get("fills", [])
+                                                if f.get("account") == min_acc and f.get("_matched_closed")
+                                            )
+                                            _post_min_ea_open = set(
+                                                _normalize_ticket(t)
+                                                for t in ea_account_info.get(min_acc, {}).get("open_tickets", [])
+                                            )
+                                            candidate_missing = [
+                                                _normalize_ticket(f["ticket"]) for f in session.get("fills", [])
+                                                if f.get("account") == min_acc
+                                                and _normalize_ticket(f["ticket"]) not in _post_min_close_set
+                                                and _normalize_ticket(f["ticket"]) not in _post_min_replaced
+                                                and _normalize_ticket(f["ticket"]) not in _post_min_ea_open
+                                            ]
+                                            # Also ensure min_acc wasn't the source of a cycle-closed ticket during this check
+                                            if not candidate_missing and min_total_fills > 0 and not min_netting:
+                                                print(f"[HEDGE-REBAL] sid={sid[:8]}: no unrecorded missing tickets remain on {min_acc} after deal-history check — aborting rollback")
+                                                continue
                                 else:
                                     tickets_to_close = [_normalize_ticket(f["ticket"]) for f in open_session_fills[:excess]]
                                     print(f"[HEDGE-REBAL] gross-match: closing oldest {excess} fills on {max_acc}")
@@ -10227,7 +10304,15 @@ def _run_hedge_monitor_all():
                                             # This is critical: without this, min_acc's external closes remain unrecorded in close_fills,
                                             # which causes Path 2 (missing tickets detector) to re-detect them after this rollback finishes
                                             # and fire a duplicate counterparty close!
+                                            _existing_min_cf = set(
+                                                _normalize_ticket(cf.get("ticket"))
+                                                for cf in session.get("close_fills", [])
+                                                if cf.get("account") == min_acc and cf.get("ticket") is not None
+                                            )
                                             for c_t in candidate_missing[:len(unique_to_add)]:
+                                                if _normalize_ticket(c_t) in _existing_min_cf:
+                                                    print(f"[HEDGE-REBAL] Skipping duplicate close_fills entry for already-closed ticket {c_t} on {min_acc}")
+                                                    continue
                                                 fill_lots = next((f.get("lots", 0) for f in session.get("fills", [])
                                                                   if f.get("account") == min_acc and _normalize_ticket(f.get("ticket")) == c_t), 0)
                                                 c_lots = fill_lots or float(session.get("sides", {}).get(min_acc, {}).get("lot_size") or session.get("lot_size", 0))
@@ -10241,6 +10326,7 @@ def _run_hedge_monitor_all():
                                                     "external": True,
                                                     "verified": bool(has_verified),
                                                 })
+                                                _existing_min_cf.add(_normalize_ticket(c_t))
                                                 session.setdefault("closed", {})[min_acc] = session.get("closed", {}).get(min_acc, 0) + 1
                                                 if fill_lots:
                                                     _update_closed_lots(session, min_acc, fill_lots)
@@ -10327,7 +10413,7 @@ def _run_hedge_monitor_all():
                         _normalize_ticket(p["ticket"])
                         for p in _position_details
                         if _normalize_ticket(p.get("ticket")) in ea_open_tickets
-                        and _session_pair in p.get("symbol", "").upper()
+                        and _normalize_symbol(_session_pair).replace("/", "") in _normalize_symbol(p.get("symbol", "")).replace("/", "")
                     )
                 else:
                     # No position_details available (e.g. EA-poll account) — fall back to total.
@@ -11607,6 +11693,11 @@ def _apply_session_mode(s, session_id, mode, old_mode=None, data=None):
     if old_mode.startswith(("cycle_", "cycle_lm_", "cycle_limit_")) and mode == "monitor":
         s["cycle_complete_ts"] = time.time()
 
+    # Clear active cycle state whenever switching into any non-cycle mode so stale
+    # cycle_account/cycle_progress cannot hijack normal close/open execution.
+    if not mode.startswith(("cycle_", "cycle_lm_", "cycle_limit_")):
+        _clear_cycle_state(s, preserve_summary=False)
+
     if mode == "close":
         if "close_count" in data:
             val = data["close_count"]
@@ -12829,6 +12920,7 @@ def _should_issue_command(session, account):
                 print(f"[CYCLE-LM-DBG] acct={account}: All done (cycled={cycled_count}, idx={idx}, fills={total_to_cycle})")
                 if session.get("action", "").startswith("cycle_lm_"):
                     session["action"] = "monitor"
+                    _clear_cycle_state(session, preserve_summary=True)
                     _save_sessions()
                     _log_event(session["id"], account, "cycle_lm_complete",
                                f"All {cycled_count} positions processed (limit-close + market-open) — switching to MONITOR")
@@ -13126,7 +13218,6 @@ def _should_issue_command(session, account):
                 # Auto-switch to monitor when all positions are cycled or 0 positions qualify
                 if session.get("action", "").startswith("cycle_"):
                     session["action"] = "monitor"
-                    _save_sessions()
                     avg_spread = 0
                     total_sc = progress.get("total_spread_cost", 0)
                     if cycled_count > 0:
@@ -13134,6 +13225,8 @@ def _should_issue_command(session, account):
                         msg = f"All {cycled_count} positions processed — avg spread cost: {avg_spread:.5f} — switching to MONITOR"
                     else:
                         msg = f"0 positions meet min AGE threshold of {cycle_days}d — cycle complete — switching to MONITOR"
+                    _clear_cycle_state(session, preserve_summary=True)
+                    _save_sessions()
                     _log_event(session["id"], account, "cycle_complete", msg)
                     print(f"[CYCLE] Complete: {cycled_count} cycled, {msg}")
                 return False  # All positions cycled or skipped
@@ -13415,7 +13508,6 @@ def _should_issue_command(session, account):
                 print(f"[CYCLE-LIMIT-DBG] acct={account}: All done (cycled={cycled_count}, idx={idx}, fills={total_to_cycle})")
                 if session.get("action", "").startswith("cycle_limit_"):
                     session["action"] = "monitor"
-                    _save_sessions()
                     avg_spread = 0
                     total_sc = progress.get("total_spread_cost", 0)
                     if cycled_count > 0:
@@ -13423,6 +13515,8 @@ def _should_issue_command(session, account):
                         msg = f"All {cycled_count} positions processed — avg spread cost: {avg_spread:.5f} — switching to MONITOR"
                     else:
                         msg = f"0 positions meet min AGE threshold of {cycle_limit_days}d — cycle complete — switching to MONITOR"
+                    _clear_cycle_state(session, preserve_summary=True)
+                    _save_sessions()
                     _log_event(session["id"], account, "cycle_limit_complete", msg)
                     print(f"[CYCLE-LIMIT] Complete: {cycled_count} cycled, {msg}")
                 return False
@@ -16150,7 +16244,7 @@ def api_status():
             if aid not in _all_acct_info:
                 _all_acct_info[aid] = ainfo
         _check_margin_alerts(_all_acct_info)
-        _check_nop_fm_alerts(_all_acct_info)
+        _check_margin_level_alerts(_all_acct_info)
         _check_position_changes(_all_acct_info)
     except Exception:
         pass
@@ -16231,11 +16325,12 @@ def api_status():
         "global_threshold": _snap_settings.get("margin_alert_threshold", 85),
         "per_account": _snap_settings.get("margin_alert_thresholds", {}),
     }
-    nop_fm_alert_data = {
-        "global_threshold": _snap_settings.get("nop_fm_alert_threshold", 100),
-        "throttle_sec": _snap_settings.get("nop_fm_alert_throttle_sec", 900),
-        "peak_throttle_sec": _snap_settings.get("nop_fm_alert_peak_throttle_sec", 0),
-        "per_account": _snap_settings.get("nop_fm_alert_thresholds", {}),
+    margin_level_alert_data = {
+        "global_threshold": _snap_settings.get("margin_level_alert_threshold", 120),
+        "throttle_sec": _snap_settings.get("margin_level_alert_throttle_sec", 900),
+        "peak_throttle_sec": _snap_settings.get("margin_level_alert_peak_throttle_sec", 0),
+        "only_peak": _snap_settings.get("margin_level_alert_only_peak", False),
+        "per_account": _snap_settings.get("margin_level_alert_thresholds", {}),
     }
 
     # Calculate optimal fund distributions
@@ -16275,7 +16370,7 @@ def api_status():
         "cycle_reminders": _snap_cycle_reminders,
         "news_blackout": {"blocked": news_blocked, "event": news_reason},
         "margin_alert": margin_alert_data,
-        "nop_fm_alert": nop_fm_alert_data,
+        "margin_level_alert": margin_level_alert_data,
         "adr_settings": _snap_settings.get("adr_settings", {}),
         "account_intended_lots": _snap_settings.get("account_intended_lots", {}),
         "default_intended_lots": _snap_settings.get("default_intended_lots", 0),
@@ -16525,13 +16620,13 @@ def update_account(account_name):
                     _save_settings()
                 except (ValueError, TypeError):
                     pass
-            if "nop_fm_alert_threshold" in data:
+            if "margin_level_alert_threshold" in data:
                 try:
-                    val = data["nop_fm_alert_threshold"]
+                    val = data["margin_level_alert_threshold"]
                     if val is not None and val != "" and float(val) > 0:
-                        dashboard_settings.setdefault("nop_fm_alert_thresholds", {})[account_name] = float(val)
+                        dashboard_settings.setdefault("margin_level_alert_thresholds", {})[account_name] = float(val)
                     else:
-                        dashboard_settings.get("nop_fm_alert_thresholds", {}).pop(account_name, None)
+                        dashboard_settings.get("margin_level_alert_thresholds", {}).pop(account_name, None)
                     _save_settings()
                 except (ValueError, TypeError):
                     pass
@@ -18701,15 +18796,20 @@ def pnl_oldest_date():
                     acct_obj = mt_bridge_clients.get(acc)
                 if not acct_obj and 'mt_bridge_client' in globals() and mt_bridge_client:
                     acct_obj = mt_bridge_client.accounts.get(acc) if hasattr(mt_bridge_client, 'accounts') else None
+                if not acct_obj and 'fix_manager' in globals() and fix_manager and hasattr(fix_manager, 'accounts'):
+                    acct_obj = fix_manager.accounts.get(acc)
+                if not acct_obj and 'iforex_manager' in globals() and iforex_manager and hasattr(iforex_manager, 'accounts'):
+                    acct_obj = iforex_manager.accounts.get(acc)
 
                 if acct_obj and hasattr(acct_obj, 'get_deal_history') and getattr(acct_obj, 'connected', False):
                     try:
                         hist = acct_obj.get_deal_history(0, int(time.time()), comment_filters=comments, exclude_balance=True)
                         if hist and isinstance(hist, dict):
                             deals = hist.get("deals", [])
+                            is_ifx_hist = getattr(acct_obj, 'conn_type', '') == 'iforex_direct'
                             for d in deals:
                                 d_comm = str(d.get("comment") or "")
-                                if comments and not any(c in d_comm for c in comments):
+                                if comments and not is_ifx_hist and not any(c in d_comm for c in comments):
                                     continue
                                 d_date = _extract_record_date(d)
                                 if d_date:
@@ -18836,6 +18936,10 @@ def pnl_request_create():
                     fix_acct = fix_manager.accounts.get(acc)
                     if fix_acct:
                         grp = fix_acct.config.get("group_label", "")
+                if not grp and 'iforex_manager' in globals() and iforex_manager:
+                    ifx_acct = iforex_manager.accounts.get(acc)
+                    if ifx_acct:
+                        grp = ifx_acct.config.get("group_label", "") or ifx_acct.config.get("label", "")
                 if not grp:
                     grp = manual_accounts.get(acc, {}).get("group_label", "")
                 return (grp or "").strip()
@@ -18888,6 +18992,10 @@ def pnl_request_create():
             # MT Direct accounts
             if mt_direct_manager:
                 for acc in mt_direct_manager.accounts:
+                    _check_account(acc)
+            # iFOREX Direct accounts
+            if 'iforex_manager' in globals() and iforex_manager:
+                for acc in iforex_manager.accounts:
                     _check_account(acc)
 
         scope_label = hedge_key if hedge_key else name
@@ -18942,7 +19050,9 @@ def pnl_request_create():
                         # --- Unrealized PnL / Swap calculation ---
                         # When comment_filters are active we must sum only the open positions
                         # whose comment matches — using equity-balance would include ALL positions.
-                        if comment_filters:
+                        # iFOREX does not store broker-side trade comments, so do not zero out
+                        # iFOREX unrealized PnL when a mixed strategy applies MT comment filters.
+                        if comment_filters and acc not in iforex_accts:
                             # Resolve the account connector so we can read individual positions
                             _pos_acct_obj = None
                             if mt_direct_manager:
@@ -19207,9 +19317,18 @@ def pnl_request_create():
             if acc in server_side_ids:
                 continue  # will be resolved by the background thread
 
-            # Determine if online: EA heartbeat, MT Direct, FIX/cTrader
+            # Determine if online: direct-managed connectors that are disconnected must NOT
+            # fall back to ea_heartbeats (they do not poll /api/pnl/pending as EAs).
+            is_direct_managed = False
+            if mt_direct_manager and acc in mt_direct_manager.accounts:
+                is_direct_managed = True
+            elif fix_manager and acc in fix_manager.accounts:
+                is_direct_managed = True
+            elif 'iforex_manager' in globals() and iforex_manager and acc in iforex_manager.accounts:
+                is_direct_managed = True
+
             online = False
-            if acc in ea_heartbeats and (now_ts - ea_heartbeats[acc]) < 45:
+            if not is_direct_managed and acc in ea_heartbeats and (now_ts - ea_heartbeats[acc]) < 45:
                 online = True
             if not online and mt_direct_manager:
                 mt_acct = mt_direct_manager.accounts.get(acc)
@@ -19218,6 +19337,10 @@ def pnl_request_create():
             if not online and fix_manager:
                 fix_acct = fix_manager.accounts.get(acc)
                 if fix_acct and getattr(fix_acct, 'connected', False):
+                    online = True
+            if not online and 'iforex_manager' in globals() and iforex_manager:
+                ifx_acct = iforex_manager.accounts.get(acc)
+                if ifx_acct and getattr(ifx_acct, 'connected', False):
                     online = True
 
             if not online:
@@ -19520,20 +19643,25 @@ def api_update_settings():
         if "margin_alert_thresholds" in data:
             dashboard_settings["margin_alert_thresholds"] = data["margin_alert_thresholds"]
             
-        if "nop_fm_alert_threshold" in data:
+        if "margin_level_alert_threshold" in data:
             try:
-                dashboard_settings["nop_fm_alert_threshold"] = float(data["nop_fm_alert_threshold"])
+                dashboard_settings["margin_level_alert_threshold"] = float(data["margin_level_alert_threshold"])
             except (ValueError, TypeError):
                 pass
-        if "nop_fm_alert_throttle_sec" in data:
+        if "margin_level_alert_throttle_sec" in data:
             try:
-                dashboard_settings["nop_fm_alert_throttle_sec"] = float(data["nop_fm_alert_throttle_sec"])
+                dashboard_settings["margin_level_alert_throttle_sec"] = float(data["margin_level_alert_throttle_sec"])
             except (ValueError, TypeError):
                 pass
-        if "nop_fm_alert_thresholds" in data:
-            dashboard_settings["nop_fm_alert_thresholds"] = data["nop_fm_alert_thresholds"]
-        if "nop_fm_alert_only_peak" in data:
-            dashboard_settings["nop_fm_alert_only_peak"] = bool(data["nop_fm_alert_only_peak"])
+        if "margin_level_alert_peak_throttle_sec" in data:
+            try:
+                dashboard_settings["margin_level_alert_peak_throttle_sec"] = float(data["margin_level_alert_peak_throttle_sec"])
+            except (ValueError, TypeError):
+                pass
+        if "margin_level_alert_thresholds" in data:
+            dashboard_settings["margin_level_alert_thresholds"] = data["margin_level_alert_thresholds"]
+        if "margin_level_alert_only_peak" in data:
+            dashboard_settings["margin_level_alert_only_peak"] = bool(data["margin_level_alert_only_peak"])
         if "position_change_alert" in data:
             dashboard_settings["position_change_alert"] = bool(data["position_change_alert"])
         if "position_change_opened" in data:
@@ -20798,32 +20926,32 @@ body.popout-strategy .cycle-reminder-banner,
   <!-- Risk Alert Thresholds -->
   <div class="settings-section">
     <h3>🚨 Risk Alert Thresholds</h3>
-    <p style="font-size:0.8rem;color:var(--text2);margin-bottom:10px;">Configure global defaults and per-account overrides for Margin Use and NOP/FM alerts. Empty override = use global default.</p>
+    <p style="font-size:0.8rem;color:var(--text2);margin-bottom:10px;">Configure global defaults and per-account overrides for Margin Use and Margin Level alerts (alerts trigger when Margin Level drops at or below threshold). Empty override = use global default.</p>
     
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
       <label style="font-size:0.85rem;font-weight:600;">Global Margin Default (%)</label>
       <input type="number" id="setMarginAlertThreshold" value="85" min="0" max="100" step="1" style="width:70px;text-align:center;" onchange="saveMarginAlertGlobal(this.value)">
     </div>
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
-      <label style="font-size:0.85rem;font-weight:600;">Global NOP/FM Default (x)</label>
-      <input type="number" id="setNopFmAlertThreshold" value="100" min="0" step="1" style="width:70px;text-align:center;" onchange="saveNopFmAlertGlobal(this.value)">
+      <label style="font-size:0.85rem;font-weight:600;">Global Margin Level Default (%)</label>
+      <input type="number" id="setMarginLevelAlertThreshold" value="120" min="0" step="1" style="width:70px;text-align:center;" onchange="saveMarginLevelAlertGlobal(this.value)">
     </div>
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
-      <label style="font-size:0.85rem;font-weight:600;">NOP/FM Throttle (seconds)</label>
-      <input type="number" id="setNopFmAlertThrottle" value="900" min="0" step="1" style="width:70px;text-align:center;" onchange="saveNopFmAlertThrottle(this.value)">
+      <label style="font-size:0.85rem;font-weight:600;">Margin Level Throttle (seconds)</label>
+      <input type="number" id="setMarginLevelAlertThrottle" value="900" min="0" step="1" style="width:70px;text-align:center;" onchange="saveMarginLevelAlertThrottle(this.value)">
     </div>
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;">
       <label style="font-size:0.85rem;font-weight:600;">Peak Breach Throttle (sec)</label>
-      <input type="number" id="setNopFmAlertPeakThrottle" value="0" min="0" step="1" style="width:70px;text-align:center;" onchange="saveNopFmAlertPeakThrottle(this.value)">
+      <input type="number" id="setMarginLevelAlertPeakThrottle" value="0" min="0" step="1" style="width:70px;text-align:center;" onchange="saveMarginLevelAlertPeakThrottle(this.value)">
 
       <label style="font-size:0.85rem;display:flex;align-items:center;gap:4px;margin-left:12px;cursor:pointer;">
-        <input type="checkbox" id="setNopFmAlertOnlyPeak" onchange="saveNopFmAlertOnlyPeak(this.checked)">
+        <input type="checkbox" id="setMarginLevelAlertOnlyPeak" onchange="saveMarginLevelAlertOnlyPeak(this.checked)">
         Only alert on previous trigger alert peak breached
       </label>
     </div>
 
     <table class="threshold-table" id="riskThresholdTable">
-      <thead><tr><th>Account</th><th>Group</th><th>Margin Thresh (%)</th><th>NOP/FM Thresh (x)</th></tr></thead>
+      <thead><tr><th>Account</th><th>Group</th><th>Margin Thresh (%)</th><th>Margin Level Thresh (%)</th></tr></thead>
       <tbody id="riskThresholdBody">
         <tr><td colspan="4" style="text-align:center;color:var(--text2);padding:16px;">No accounts yet</td></tr>
       </tbody>
@@ -26680,16 +26808,16 @@ async function loadSettings() {
     renderThresholds(s.fee_thresholds || {});
     // Margin alert threshold
     document.getElementById('setMarginAlertThreshold').value = s.margin_alert_threshold != null ? s.margin_alert_threshold : 85;
-    document.getElementById('setNopFmAlertThreshold').value = s.nop_fm_alert_threshold != null ? s.nop_fm_alert_threshold : 100;
-    document.getElementById('setNopFmAlertThrottle').value = s.nop_fm_alert_throttle_sec != null ? s.nop_fm_alert_throttle_sec : 900;
-    if (document.getElementById('setNopFmAlertPeakThrottle')) {
-      document.getElementById('setNopFmAlertPeakThrottle').value = s.nop_fm_alert_peak_throttle_sec != null ? s.nop_fm_alert_peak_throttle_sec : 0;
+    document.getElementById('setMarginLevelAlertThreshold').value = s.margin_level_alert_threshold != null ? s.margin_level_alert_threshold : 120;
+    document.getElementById('setMarginLevelAlertThrottle').value = s.margin_level_alert_throttle_sec != null ? s.margin_level_alert_throttle_sec : 900;
+    if (document.getElementById('setMarginLevelAlertPeakThrottle')) {
+      document.getElementById('setMarginLevelAlertPeakThrottle').value = s.margin_level_alert_peak_throttle_sec != null ? s.margin_level_alert_peak_throttle_sec : 0;
     }
-    document.getElementById('setNopFmAlertOnlyPeak').checked = !!s.nop_fm_alert_only_peak;
+    document.getElementById('setMarginLevelAlertOnlyPeak').checked = !!s.margin_level_alert_only_peak;
     
     renderRiskThresholds(
-      s.margin_alert_threshold || 85, s.margin_alert_thresholds || {},
-      s.nop_fm_alert_threshold || 100, s.nop_fm_alert_thresholds || {}
+      s.margin_alert_threshold != null ? s.margin_alert_threshold : 85, s.margin_alert_thresholds || {},
+      s.margin_level_alert_threshold != null ? s.margin_level_alert_threshold : 120, s.margin_level_alert_thresholds || {}
     );
     // Position change alert
     const posAlertEnabled = !!s.position_change_alert;
@@ -26762,47 +26890,50 @@ async function saveMarginAlertGlobal(value) {
   } catch(e) { console.error('Failed to save global margin threshold:', e); }
 }
 
-async function saveNopFmAlertGlobal(value) {
+async function saveMarginLevelAlertGlobal(value) {
   try {
-    const val = parseFloat(value) || 100;
+    const parsed = parseFloat(value);
+    const val = isNaN(parsed) ? 120 : parsed;
     await fetch('/api/settings', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({nop_fm_alert_threshold: val})
+      body: JSON.stringify({margin_level_alert_threshold: val})
     });
-    if (window._nopFmAlertData) { window._nopFmAlertData.global_threshold = val; }
-  } catch(e) { console.error('Failed to save global NOP/FM threshold:', e); }
+    if (window._marginLevelAlertData) { window._marginLevelAlertData.global_threshold = val; }
+  } catch(e) { console.error('Failed to save global Margin Level threshold:', e); }
 }
 
-async function saveNopFmAlertThrottle(value) {
+async function saveMarginLevelAlertThrottle(value) {
   try {
-    const val = parseFloat(value) || 900;
+    const parsed = parseFloat(value);
+    const val = isNaN(parsed) ? 900 : parsed;
     await fetch('/api/settings', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({nop_fm_alert_throttle_sec: val})
+      body: JSON.stringify({margin_level_alert_throttle_sec: val})
     });
-    if (window._nopFmAlertData) { window._nopFmAlertData.throttle_sec = val; }
-  } catch(e) { console.error('Failed to save NOP/FM throttle:', e); }
+    if (window._marginLevelAlertData) { window._marginLevelAlertData.throttle_sec = val; }
+  } catch(e) { console.error('Failed to save Margin Level throttle:', e); }
 }
 
-async function saveNopFmAlertPeakThrottle(value) {
+async function saveMarginLevelAlertPeakThrottle(value) {
   try {
-    const val = parseFloat(value) || 0;
+    const parsed = parseFloat(value);
+    const val = isNaN(parsed) ? 0 : parsed;
     await fetch('/api/settings', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({nop_fm_alert_peak_throttle_sec: val})
+      body: JSON.stringify({margin_level_alert_peak_throttle_sec: val})
     });
-    if (window._nopFmAlertData) { window._nopFmAlertData.peak_throttle_sec = val; }
-  } catch(e) { console.error('Failed to save NOP/FM peak throttle:', e); }
+    if (window._marginLevelAlertData) { window._marginLevelAlertData.peak_throttle_sec = val; }
+  } catch(e) { console.error('Failed to save Margin Level peak throttle:', e); }
 }
 
-async function saveNopFmAlertOnlyPeak(checked) {
+async function saveMarginLevelAlertOnlyPeak(checked) {
   try {
     await fetch('/api/settings', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({nop_fm_alert_only_peak: checked})
+      body: JSON.stringify({margin_level_alert_only_peak: checked})
     });
-    if (window._nopFmAlertData) { window._nopFmAlertData.only_peak = checked; }
-  } catch(e) { console.error('Failed to save NOP/FM only peak:', e); }
+    if (window._marginLevelAlertData) { window._marginLevelAlertData.only_peak = checked; }
+  } catch(e) { console.error('Failed to save Margin Level only peak:', e); }
 }
 
 // ── ADR Settings ───────────────────────────────────────────────────────────
@@ -27183,7 +27314,7 @@ async function saveEaPollEnabled(enabled) {
   } catch(e) { console.error('Failed to save EA poll enabled:', e); }
 }
 
-function renderRiskThresholds(globalMargin, perAccMargin, globalNopFm, perAccNopFm) {
+function renderRiskThresholds(globalMargin, perAccMargin, globalMarginLevel, perAccMarginLevel) {
   const tbody = document.getElementById('riskThresholdBody');
   if (!tbody) return;
   const allAccounts = new Set();
@@ -27201,7 +27332,7 @@ function renderRiskThresholds(globalMargin, perAccMargin, globalNopFm, perAccNop
                 (fix_accounts_cache[acc] || {}).group_label || '';
                 
     const marginOverride = perAccMargin[acc] !== undefined && perAccMargin[acc] !== null && perAccMargin[acc] !== 0 ? perAccMargin[acc] : '';
-    const nopFmOverride = perAccNopFm[acc] !== undefined && perAccNopFm[acc] !== null && perAccNopFm[acc] !== 0 ? perAccNopFm[acc] : '';
+    const marginLevelOverride = perAccMarginLevel[acc] !== undefined && perAccMarginLevel[acc] !== null && perAccMarginLevel[acc] !== 0 ? perAccMarginLevel[acc] : '';
     
     rows.push('<tr>' +
       '<td>' + acc + '</td>' +
@@ -27209,9 +27340,9 @@ function renderRiskThresholds(globalMargin, perAccMargin, globalNopFm, perAccNop
       '<td><input type="number" min="0" max="100" step="1" value="' + marginOverride + '" placeholder="' + globalMargin + '" ' +
       'style="width:70px;text-align:center;' + (marginOverride === '' ? 'color:var(--text2);' : '') + '" ' +
       'onchange="saveRiskAlert(\'' + acc + '\', \'margin_alert_threshold\', this.value)" /></td>' +
-      '<td><input type="number" min="0" step="1" value="' + nopFmOverride + '" placeholder="' + globalNopFm + '" ' +
-      'style="width:70px;text-align:center;' + (nopFmOverride === '' ? 'color:var(--text2);' : '') + '" ' +
-      'onchange="saveRiskAlert(\'' + acc + '\', \'nop_fm_alert_threshold\', this.value)" /></td>' +
+      '<td><input type="number" min="0" step="1" value="' + marginLevelOverride + '" placeholder="' + globalMarginLevel + '" ' +
+      'style="width:70px;text-align:center;' + (marginLevelOverride === '' ? 'color:var(--text2);' : '') + '" ' +
+      'onchange="saveRiskAlert(\'' + acc + '\', \'margin_level_alert_threshold\', this.value)" /></td>' +
     '</tr>');
   });
   tbody.innerHTML = rows.join('');
@@ -27375,6 +27506,7 @@ async function refreshData() {
     swap_delta_cache = data.swap_delta || {};
     window._newsBlackout = data.news_blackout || {};
     window._marginAlertData = data.margin_alert || {global_threshold: 85, per_account: {}};
+    window._marginLevelAlertData = data.margin_level_alert || {global_threshold: 120, per_account: {}};
     // ADR settings — used by _pipsToMcCell for bar scaling
     window._adrSettings = data.adr_settings || {default: 80};
     window._accountIntendedLots = data.account_intended_lots || {};
@@ -29376,9 +29508,9 @@ async function saveRiskAlert(id, field, value) {
     if (field === 'margin_alert_threshold' && window._marginAlertData) {
       if (val) { window._marginAlertData.per_account[id] = val; }
       else { delete window._marginAlertData.per_account[id]; }
-    } else if (field === 'nop_fm_alert_threshold' && window._nopFmAlertData) {
-      if (val) { window._nopFmAlertData.per_account[id] = val; }
-      else { delete window._nopFmAlertData.per_account[id]; }
+    } else if (field === 'margin_level_alert_threshold' && window._marginLevelAlertData) {
+      if (val) { window._marginLevelAlertData.per_account[id] = val; }
+      else { delete window._marginLevelAlertData.per_account[id]; }
     }
   } catch(e) { console.error(`Failed to save ${field}:`, e); }
 }
