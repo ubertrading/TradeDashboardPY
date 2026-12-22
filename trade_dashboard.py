@@ -7700,6 +7700,7 @@ def _get_live_position_count(account, session):
                     t = p.get("ticket") or p.get("id")
                     if t:
                         live_tickets.add(_normalize_ticket(t))
+        last_upd = 0
         # 2. Query EA polled / general account info cache (also used for MtBridgeService accounts)
         if not data_available:
             ainfo = ea_account_info.get(account, {}) or account_info.get(account, {})
@@ -7732,8 +7733,13 @@ def _get_live_position_count(account, session):
             if f.get("account") == account:
                 session_fills_exist = True
                 norm_t = _normalize_ticket(f.get("ticket"))
-                if norm_t not in close_set and norm_t in live_tickets:
-                    session_open_count += 1
+                if norm_t not in close_set:
+                    if norm_t in live_tickets:
+                        session_open_count += 1
+                    elif last_upd > 0 and f.get("ts_epoch", 0) >= (last_upd - 1.5):
+                        # Fill happened after/near the last open_tickets poll;
+                        # count it so rapid consecutive fills aren't misread as missing.
+                        session_open_count += 1
 
         if session_fills_exist:
             # ── Cycle gap guard ──────────────────────────────────────────────
@@ -10363,6 +10369,9 @@ def _run_hedge_monitor_all():
                                 session["rollback_tickets"] = {}
                                 session.pop("rollback_start_ts", None)
                                 session.pop("rollback_reason", None)
+                                session.pop("rollback_user_approved", None)
+                                for _rb_acc in sides:
+                                    _rollback_pending_confirmations.pop((sid, _rb_acc), None)
                                 _save_sessions()
                             session.pop("imbalance_rebal_ts", None)
 
@@ -32614,6 +32623,13 @@ if __name__ == '__main__':
                         if session.get("match_mode") == "lots":
                             fl = session.setdefault("filled_lots", {})
                             fl[account] = round(fl.get(account, 0.0) + fill_lot_size, 4)
+
+                        if ticket:
+                            _ainfo_fill = ea_account_info.get(account)
+                            if _ainfo_fill and isinstance(_ainfo_fill.get("open_tickets"), list):
+                                _norm_fill_t = _normalize_ticket(ticket)
+                                if _norm_fill_t not in {_normalize_ticket(t) for t in _ainfo_fill["open_tickets"]}:
+                                    _ainfo_fill["open_tickets"] = list(_ainfo_fill["open_tickets"]) + [ticket]
                             
                         _log_event(session_id, account, "trade_filled",
                                    f"[MT-DIRECT] ticket={ticket} price={fill_price} lots={fill_lot_size} "
@@ -32682,6 +32698,8 @@ if __name__ == '__main__':
                                     session.get("rollback_tickets", {}).pop(account, None)
                             if rb.get(account, 0) <= 0:
                                 session.get("rollback_start_ts", {}).pop(account, None)
+                                session.get("rollback_user_approved", {}).pop(account, None)
+                                _rollback_pending_confirmations.pop((session_id, account), None)
                             else:
                                 session.setdefault("rollback_start_ts", {})[account] = time.time()
 
@@ -32737,9 +32755,12 @@ if __name__ == '__main__':
                         rb_tickets = session.get("rollback_tickets", {}).get(account, [])
                         if rb_tickets:
                             rb_tickets.pop(0)
-                            if not rb_tickets:
-                                session.get("rollback_tickets", {}).pop(account, None)
+                        if not rb_tickets:
+                            session.get("rollback_tickets", {}).pop(account, None)
                         session.get("rollback_start_ts", {}).pop(account, None)
+                        if rb.get(account, 0) <= 0:
+                            session.get("rollback_user_approved", {}).pop(account, None)
+                            _rollback_pending_confirmations.pop((session_id, account), None)
 
                     # ── Cycle safety: if error during reopen phase, retry or abort ──
                     # Mirrors the same logic in the EA-poll trade_result error handler.

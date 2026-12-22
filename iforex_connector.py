@@ -37,6 +37,12 @@ INSTRUMENT_MAP = {
     "USD/CAD": 12035,
     "USDCHF": 12036,
     "USD/CHF": 12036,
+    "GBPCHF": 4100,
+    "GBP/CHF": 4100,
+    "AUDCHF": 260,
+    "AUD/CHF": 260,
+    "EURCHF": 3588,
+    "EUR/CHF": 3588,
     "GOLD": 13103,
     "XAUUSD": 13103,
     "GOLD/USD": 13103,
@@ -52,6 +58,9 @@ REVERSE_INSTRUMENT_MAP = {
     7727: "NZDUSD",
     12035: "USDCAD",
     12036: "USDCHF",
+    4100: "GBPCHF",
+    260: "AUDCHF",
+    3588: "EURCHF",
     13103: "GOLD",
     24623: "OIL"
 }
@@ -328,6 +337,7 @@ class IForexAccount:
         sym_clean = symbol.upper().replace("/", "").replace(" ", "").replace("-", "").replace(".", "")
         inst_id = INSTRUMENT_MAP.get(sym_clean)
         if not inst_id:
+            logger.debug("[%s] fetch_quote_live: unmapped iFOREX symbol %s", self.account_id, symbol)
             return None
 
         # 1. Primary: FeedsHistory/GetTicks (real live ticks: rateType 1 = Bid, rateType 0 = Ask)
@@ -995,8 +1005,11 @@ class IForexAccount:
         Open a new position directly via HTTP POST.
         amount: lot size or notional quantity (for Forex pairs, 1 lot = 100,000 units of base currency)
         """
-        sym_clean = symbol.upper().replace("/", "")
-        inst_id = INSTRUMENT_MAP.get(sym_clean, 3631)
+        sym_clean = symbol.upper().replace("/", "").replace(" ", "").replace("-", "").replace(".", "")
+        inst_id = INSTRUMENT_MAP.get(sym_clean)
+        if not inst_id:
+            logger.error("[%s] OpenDeal aborted: unmapped iFOREX symbol %r", self.account_id, symbol)
+            return {"Status": 0, "error": f"Unmapped iFOREX symbol: {symbol}"}
         dir_code = 1 if str(direction).upper() in ("BUY", "1", "OP_BUY") else 0
         if other_rate is None:
             other_rate = market_rate
