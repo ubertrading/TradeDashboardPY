@@ -5988,11 +5988,12 @@ _DEFAULT_SETTINGS = {
     "default_intended_lots": 0,  # default lots to use for Opt Eq calculation when positions are closed
     "account_intended_lots": {},   # account_id -> intended lots override
     # Trading Parameters (execution timeout / retry)
-    "exec_timeout_sec": 60,
-    "exec_alert_on_timeout": False,
-    "exec_halt_on_timeout": False,
+    "exec_timeout_sec": 30,
+    "exec_alert_on_timeout": True,
+    "exec_halt_on_timeout": True,
     "exec_retry_close": False,
     "exec_retry_max": 5,
+    "max_slippage_allowed": 0,  # max adverse slippage in points (0 = disabled)
     "fund_email_enabled": True,
     "fund_email_time": "08:00",
     "auto_cycle_time_est": "",
@@ -8232,6 +8233,8 @@ def _cycle_handle_fill(session, account, data, cmd_sent_ts, session_id):
     progress.setdefault("new_cycle_tickets", []).append(str(ticket))
     session["cycle_progress"] = progress
 
+    _check_open_slippage_failsafe(session, session_id, account, fill_price, quote_price, ticket=ticket)
+
     # Check if we have all batch fills — if not, stay in open phase
     if fills_so_far < batch_size:
         print(f"[CYCLE] Waiting for {batch_size - fills_so_far} more batch fill(s) on {account}")
@@ -8518,6 +8521,85 @@ def _send_trade_alert(session_id, event_entry):
         _send_email(subject, body, account_id=acct)
         _send_telegram(tg_msg, account_id=acct)
     threading.Thread(target=_send, daemon=True, name=f"TradeAlert-{ev}").start()
+
+
+def _check_open_slippage_failsafe(session, session_id, account, fill_price, quote_price, ticket=None):
+    """Check if an open fill experienced adverse slippage beyond max_slippage_allowed.
+    If exceeded, stop opening mode (switch session action to 'monitor') and send alert.
+    Returns True if slippage exceeded threshold, False otherwise."""
+    try:
+        max_slip = float(dashboard_settings.get("max_slippage_allowed", 0) or 0)
+    except (ValueError, TypeError):
+        max_slip = 0.0
+    if max_slip <= 0 or fill_price is None or quote_price is None:
+        return False
+    try:
+        fp = float(fill_price)
+        qp = float(quote_price)
+    except (ValueError, TypeError):
+        return False
+    if fp <= 0 or qp <= 0:
+        return False
+
+    side_info = session.get("sides", {}).get(account, {})
+    side_action = side_info.get("action")
+    if not side_action:
+        side_num = side_info.get("side_number", 1)
+        side_action = "buy" if side_num == 1 else "sell"
+    side_action = str(side_action).lower()
+
+    pair = (side_info.get("pair") or session.get("pair", "")).upper()
+    pip_mult = 1000.0 if "JPY" in pair else 100000.0
+
+    raw_diff = (fp - qp) if side_action == "buy" else (qp - fp)
+    slip_pts = round(raw_diff * pip_mult, 1)
+    if slip_pts <= max_slip:
+        return False
+
+    old_action = session.get("action", "")
+    stopped_opening = False
+    if old_action == "open" or old_action.startswith("cycle_"):
+        session["action"] = "monitor"
+        if _is_limit_mode(old_action):
+            _clear_limit_tps_for_session(session_id, session)
+        stopped_opening = True
+
+    acct_label = get_account_label(account)
+    sid_short = session_id[:8] if session_id else "unknown"
+    status_note = "Stopped opening mode (switched to MONITOR)." if stopped_opening else f"Session mode: {old_action}."
+    msg = (
+        f"SLIPPAGE FAILSAFE TRIGGERED on {acct_label} ({account}) for {pair} {side_action.upper()} "
+        f"(session {sid_short}, ticket={ticket}): "
+        f"adverse slippage={slip_pts:+.1f} pts > max={max_slip:.1f} pts "
+        f"(quote={qp}, fill={fp}). {status_note}"
+    )
+    print(f"[SLIPPAGE-FAILSAFE] {msg}")
+    _log_event(session_id, account, "slippage_halt", msg)
+    _save_sessions()
+
+    tg_msg = (
+        f"🚨 <b>SLIPPAGE FAILSAFE TRIGGERED</b>\n"
+        f"Account: <b>{acct_label}</b> (<code>{account}</code>)\n"
+        f"Pair: <b>{pair}</b> ({side_action.upper()})\n"
+        f"Session: <code>{sid_short}</code> | Ticket: <code>{ticket}</code>\n"
+        f"Slippage: <b>{slip_pts:+.1f} pts</b> (Max: {max_slip:.1f} pts)\n"
+        f"Quote: <code>{qp}</code> → Fill: <code>{fp}</code>\n"
+        f"Action: {status_note}"
+    )
+    email_subject = f"🚨 SLIPPAGE FAILSAFE: {pair} {acct_label} ({slip_pts:+.1f} pts)"
+
+    def _dispatch_slippage_alert(_subj=email_subject, _body=msg, _tg=tg_msg, _acc=account):
+        try:
+            _send_email(_subj, _body, account_id=_acc)
+        except Exception:
+            pass
+        try:
+            _send_telegram(_tg, account_id=_acc, red_alert=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_dispatch_slippage_alert, daemon=True, name="SlippageAlert").start()
+    return True
 def _new_session(data):
     """Create a new session dict from request data."""
     sid = str(uuid.uuid4())
@@ -9799,12 +9881,13 @@ def _run_hedge_monitor_all():
                           f"(close counts balanced: {closed_counts})")
                     _save_sessions()
 
-            # Skip during close phase — the normal close flow handles this.
-            # Also skip close_limit — positions close passively via TP; hedge
+            # Skip close_limit — positions close passively via TP; hedge
             # monitor would otherwise treat it as an "externally closed" event
             # and queue spurious rollbacks on the paired account.
+            # Note: normal "close" mode IS monitored so any broker-level
+            # imbalance during closing is detected and rebalanced automatically.
             sess_action = session.get("action", "")
-            if sess_action in ("close", "close_limit"):
+            if sess_action.startswith("close_limit"):
                 continue
             sides = session.get("sides", {})
             # Cycle mode: allow hedge monitor ONLY when fully settled post-reopen
@@ -9830,6 +9913,12 @@ def _run_hedge_monitor_all():
             # legitimately-closed positions as external closes, triggering spurious rollbacks.
             cycle_fail_ts = session.get("cycle_fail_ts", 0)
             if cycle_fail_ts > 0 and (now_ts - cycle_fail_ts) < 30:
+                continue
+
+            # ── Hedge execution timeout (open / close) ──
+            # Run BEFORE startup cooldown so a 30s leg disparity on a newly started
+            # session is still caught, alerted, and switched to monitor mode.
+            if sess_action in ("open", "close") and _check_hedge_exec_timeout(session, sid):
                 continue
 
             # STARTUP COOLDOWN: Skip hedge monitor for the first 30s after session start
@@ -10057,15 +10146,24 @@ def _run_hedge_monitor_all():
                         if net_1 is None or net_2 is None:
                             pass  # One or both sides have stale data — skip
                         elif net_1 != net_2:
-                            # ── OPENING / REBALANCING GRACE PERIOD ──
-                            # If session is in OPEN mode (within 8s of fill) OR recently transitioned to monitor (within 5s),
+                            # ── OPENING / CLOSING / REBALANCING GRACE PERIOD ──
+                            # If session is in OPEN mode (within 8s of fill), CLOSE mode (within 8s of close_fill
+                            # or while a close command is in-flight), OR recently transitioned to monitor (within 5s),
                             # grant a brief grace period for broker position sync and counterparty leg to execute.
                             last_fill_ts = max((f.get("ts_epoch", 0) for f in session.get("fills", [])), default=0)
+                            last_close_ts = max((cf.get("ts_epoch", 0) for cf in session.get("close_fills", [])), default=0)
                             post_open_settle_ts = session.get("post_open_settle_ts", 0)
                             in_open_mode = session.get("action", "") in ("open", "open_limit")
-                            if (in_open_mode and (now_ts - last_fill_ts) < 8.0) or (now_ts - post_open_settle_ts) < 5.0:
+                            in_close_mode = session.get("action", "") == "close"
+                            close_in_flight = in_close_mode and any(
+                                in_flight_commands.get((sid, a), 0) > 0 and (now_ts - in_flight_commands.get((sid, a), 0)) < 10.0
+                                for a in sides
+                            )
+                            if ((in_open_mode and (now_ts - last_fill_ts) < 8.0)
+                                    or (in_close_mode and ((now_ts - last_close_ts) < 8.0 or close_in_flight))
+                                    or (now_ts - post_open_settle_ts) < 5.0):
                                 print(f"[HEDGE-REBAL] sid={session.get('id', '')[:8]}: SUPPRESSING rollback "
-                                      f"({net_1} vs {net_2}) — recent fill or open mode (age={round(now_ts - last_fill_ts, 1)}s < 8s/5s grace period)")
+                                      f"({net_1} vs {net_2}) — recent fill/close or in-flight grace period")
                                 continue
 
                             # ── GLOBAL HEDGE SAFETY CHECK (per-instrument) ──
@@ -10173,7 +10271,13 @@ def _run_hedge_monitor_all():
                                         # min_acc NEVER opened any position in this session (e.g. order open failure / 403 error).
                                         # There is no missing counterparty position to verify in deal history — position was never created.
                                         has_verified = True
+                                    elif not candidate_missing and not min_netting:
+                                        # min_acc has prior open positions (min_total_fills > 0), and all of them are still open.
+                                        # The imbalance comes from an unhedged extra open on max_acc (e.g. an open order failed on min_acc),
+                                        # not from an existing min_acc position closing. Skip deal-history check and use normal debounce.
+                                        has_verified = False
                                     else:
+                                        _had_candidate_missing = bool(candidate_missing)
                                         min_acct_obj = None
                                         if mt_direct_manager and min_acc in mt_direct_manager.accounts:
                                             min_acct_obj = mt_direct_manager.accounts.get(min_acc)
@@ -10222,7 +10326,7 @@ def _run_hedge_monitor_all():
                                             )
                                             _post_cycle_done = session.get("cycle_complete_ts", 0)
                                             if (
-                                                _post_act in ("close", "close_limit")
+                                                _post_act.startswith("close_limit")
                                                 or _post_prog.get("phase") == "open"
                                                 or _post_prog.get("open_dispatched")
                                                 or _post_prog.get("close_dispatched")
@@ -10261,7 +10365,7 @@ def _run_hedge_monitor_all():
                                                 and _normalize_ticket(f["ticket"]) not in _post_min_ea_open
                                             ]
                                             # Also ensure min_acc wasn't the source of a cycle-closed ticket during this check
-                                            if not candidate_missing and min_total_fills > 0 and not min_netting:
+                                            if _had_candidate_missing and not candidate_missing and min_total_fills > 0 and not min_netting:
                                                 print(f"[HEDGE-REBAL] sid={sid[:8]}: no unrecorded missing tickets remain on {min_acc} after deal-history check — aborting rollback")
                                                 continue
                                 else:
@@ -11438,6 +11542,26 @@ def _is_completing_hedge(session, account=None):
         return any(_get_net_open(session, o_a) > my_net for o_a in sides if o_a != account)
 
 
+def _is_completing_close_hedge(session, account=None):
+    """
+    Check if an account (or any account in session if account=None) in CLOSE mode
+    has more net open positions than the paired side and must close to restore balance.
+    """
+    action = session.get("action", "")
+    if action != "close" and not action.startswith("close_limit"):
+        return False
+    sides = session.get("sides", {})
+    if len(sides) < 2:
+        return False
+    if account is None:
+        counts = [_get_net_open(session, a) for a in sides]
+        return min(counts) < max(counts)
+    if account not in sides:
+        return False
+    my_net = _get_net_open(session, account)
+    return my_net > 0 and any(_get_net_open(session, o_a) < my_net for o_a in sides if o_a != account)
+
+
 def _is_cycle_mid_flight(session, session_id=None):
     """
     Check if a session is currently in the middle of cycling a position
@@ -11527,12 +11651,10 @@ def _is_session_mid_flight(session, session_id=None):
         if _is_completing_hedge(session):
             return True
 
-    # 4. Close mode: completing close leg pending (unbalanced closes)
-    if action in ("close", "close_limit"):
-        if len(sides) >= 2:
-            closed_counts = [session.get("closed", {}).get(a, 0) for a in sides]
-            if closed_counts and min(closed_counts) < max(closed_counts):
-                return True
+    # 4. Close mode: completing close leg pending (unbalanced net open positions)
+    if action == "close" or action.startswith("close_limit"):
+        if _is_completing_close_hedge(session):
+            return True
 
     return False
 
@@ -11684,6 +11806,8 @@ def _apply_session_mode(s, session_id, mode, old_mode=None, data=None):
         data["close_count"] = s.pop("pending_close_count")
 
     s["action"] = mode
+    s.pop("_hedge_imbalance_since", None)
+    s.pop("_last_hedge_timeout_alert_ts", None)
     s.pop("pending_mode", None)
     s.pop("pending_mode_ts", None)
     s.pop("pending_close_count", None)
@@ -11921,6 +12045,117 @@ def _check_and_apply_pending_mode(session, session_id=None):
     return False
 
 
+def _check_hedge_exec_timeout(session, sid):
+    """Enforce hedge execution timeout across all legs of a session.
+
+    If one leg of a hedge opens/closes (or an execution command is in-flight)
+    and the paired leg does not finish within exec_timeout_sec (default 30s),
+    send an alert and switch the session to 'monitor' mode so no new positions
+    are opened. Returns True if the session was halted to monitor mode.
+    """
+    if not session or session.get("status") not in ("active", "partial_close"):
+        return False
+
+    action = session.get("action", "")
+    if action not in ("open", "close"):
+        session.pop("_hedge_imbalance_since", None)
+        return False
+
+    strat_id = session.get("strategy_id")
+    if strat_id:
+        strat = strategies.get(strat_id)
+        if not strat or not strat.get("running", False) or not strat.get("enabled", True):
+            return False
+
+    sides = session.get("sides", {})
+    if len(sides) < 2:
+        return False
+
+    now_ts = time.time()
+    exec_timeout = float(dashboard_settings.get("exec_timeout_sec", 30) or 30)
+    alert_enabled = dashboard_settings.get("exec_alert_on_timeout", True)
+    halt_enabled = dashboard_settings.get("exec_halt_on_timeout", True)
+
+    timeout_reason = None
+    alert_acc = None
+    elapsed_sec = 0.0
+
+    # 1. Check cross-side hedge leg imbalance (catches cases where one leg filled/closed
+    #    and the paired leg keeps failing/retrying, resetting in_flight_commands each time).
+    counts = {acc: _get_net_open(session, acc) for acc in sides}
+    min_c = min(counts.values())
+    max_c = max(counts.values())
+    if min_c < max_c:
+        since = session.get("_hedge_imbalance_since", 0)
+        if not since:
+            session["_hedge_imbalance_since"] = now_ts
+        elif (now_ts - since) >= exec_timeout:
+            elapsed_sec = now_ts - since
+            lagging = [a for a, c in counts.items() if (c == min_c if action == "open" else c == max_c)]
+            alert_acc = lagging[0] if lagging else next(iter(sides))
+            counts_str = ", ".join(f"{a}={c}" for a, c in counts.items())
+            timeout_reason = (
+                f"Hedge {action.upper()} leg did not complete within {int(elapsed_sec)}s "
+                f"(net open: {counts_str}; lagging: {alert_acc})"
+            )
+    else:
+        session.pop("_hedge_imbalance_since", None)
+
+    # 2. Check stuck in-flight command on any side (ignore future error-backoff timestamps).
+    if not timeout_reason:
+        # In close mode with exec_retry_close enabled, let retry logic handle single-command retries
+        # up to exec_retry_max unless the overall hedge imbalance already timed out above.
+        if not (action == "close" and dashboard_settings.get("exec_retry_close")):
+            for acc in sides:
+                flight_ts = in_flight_commands.get((sid, acc), 0)
+                if 0 < flight_ts <= now_ts and (now_ts - flight_ts) >= exec_timeout:
+                    elapsed_sec = now_ts - flight_ts
+                    alert_acc = acc
+                    timeout_reason = (
+                        f"Execution timeout on {acc}: no {action} fill confirmed after {int(elapsed_sec)}s"
+                    )
+                    break
+
+    if not timeout_reason:
+        return False
+
+    pair = session.get("pair", "")
+    msg = (
+        f"[HEDGE-TIMEOUT] {pair} (session {sid[:8] if sid else 'unknown'}): {timeout_reason}. "
+        f"Switching to MONITOR mode — no new positions will be opened."
+    )
+    print(msg)
+
+    last_alert = session.get("_last_hedge_timeout_alert_ts", 0)
+    if (now_ts - last_alert) >= exec_timeout:
+        session["_last_hedge_timeout_alert_ts"] = now_ts
+        _log_event(sid, alert_acc or "", "hedge_exec_timeout", msg)
+        if alert_enabled:
+            def _dispatch_timeout_alert(_pair=pair, _msg=msg, _acc=alert_acc):
+                try:
+                    _send_email(f"HEDGE EXEC TIMEOUT: {_pair}", _msg, account_id=_acc)
+                    _send_telegram(_msg, account_id=_acc)
+                except Exception:
+                    pass
+            threading.Thread(target=_dispatch_timeout_alert, daemon=True).start()
+
+    if halt_enabled:
+        session["action"] = "monitor"
+        session.pop("_hedge_imbalance_since", None)
+        for acc in sides:
+            in_flight_commands.pop((sid, acc), None)
+            in_flight_retry_counts.pop((sid, acc), None)
+        if session.get("rollback_needed") or session.get("rollback_tickets"):
+            session["rollback_needed"] = {}
+            session["rollback_tickets"] = {}
+            session.pop("rollback_start_ts", None)
+        _log_event(sid, alert_acc or "", "exec_halt", f"Switched to monitor mode: {timeout_reason}")
+        _save_sessions()
+        return True
+
+    return False
+
+
 def _should_issue_command(session, account):
     """
     Determine if a command should be issued to this account based on
@@ -12154,10 +12389,8 @@ def _should_issue_command(session, account):
                 is_allowed = True
             else:
                 print(f"[PAUSING-GATE] {account}: BLOCKED — not completing hedge leg, waiting to pause")
-        elif _action_check in ("close", "close_limit"):
-            sides = session.get("sides", {})
-            my_closed = session.get("closed", {}).get(account, 0)
-            if any(session.get("closed", {}).get(oa, 0) > my_closed for oa in sides if oa != account):
+        elif _action_check == "close" or _action_check.startswith("close_limit"):
+            if _is_completing_close_hedge(session, account):
                 is_allowed = True
             else:
                 print(f"[PAUSING-GATE] {account}: BLOCKED — close legs balanced, waiting to pause")
@@ -12176,7 +12409,7 @@ def _should_issue_command(session, account):
     # Check if the parent strategy is running
     # Bypass for: cycle operations (maintenance), monitor mode (rebalancing), or completing hedge leg
     strat_id = session.get("strategy_id")
-    if strat_id and not _action_check.startswith("cycle_") and _action_check != "monitor" and not _is_completing_hedge(session, account):
+    if strat_id and not _action_check.startswith("cycle_") and _action_check != "monitor" and not _is_completing_hedge(session, account) and not _is_completing_close_hedge(session, account):
         strat = strategies.get(strat_id)
         if strat and not strat.get("running", False):
             return False
@@ -12206,9 +12439,13 @@ def _should_issue_command(session, account):
             if _sv is session:
                 _sid = _sk
                 break
+
+    if _action_check in ("open", "close") and _check_hedge_exec_timeout(session, _sid):
+        return False
+
     flight_key = (_sid, account)
     flight_ts = in_flight_commands.get(flight_key, 0)
-    exec_timeout = dashboard_settings.get("exec_timeout_sec", 60)
+    exec_timeout = dashboard_settings.get("exec_timeout_sec", 30)
     flight_timeout = exec_timeout  # Same timeout for all operations including cycles
 
     # CYCLE-LIMIT: clear stale in-flight entries left over from the prior open/fill phase.
@@ -12231,19 +12468,24 @@ def _should_issue_command(session, account):
         # Timeout exceeded — command was sent but no fill received
         if elapsed >= flight_timeout and flight_ts > 0:
             acct_label = account
-            if dashboard_settings.get("exec_alert_on_timeout"):
+            if dashboard_settings.get("exec_alert_on_timeout", True):
                 msg = f"Execution timeout on {acct_label}: no fill received after {int(elapsed)}s"
                 print(f"[EXEC-TIMEOUT] {msg}")
                 _log_event(session.get('id', ''), account, 'exec_timeout', msg)
-                try:
-                    _send_email(f"EXEC TIMEOUT: {acct_label}", msg, account_id=account)
-                    _send_telegram(msg, account_id=account)
-                except Exception:
-                    pass
-            if dashboard_settings.get("exec_halt_on_timeout"):
+                def _dispatch_exec_alert(_acct=acct_label, _msg=msg, _acc_id=account):
+                    try:
+                        _send_email(f"EXEC TIMEOUT: {_acct}", _msg, account_id=_acc_id)
+                        _send_telegram(_msg, account_id=_acc_id)
+                    except Exception:
+                        pass
+                threading.Thread(target=_dispatch_exec_alert, daemon=True).start()
+            if dashboard_settings.get("exec_halt_on_timeout", True):
                 print(f"[EXEC-HALT] Halting {acct_label} — execution timeout after {int(elapsed)}s")
                 _log_event(session.get('id', ''), account, 'exec_halt', f"Halted due to exec timeout ({int(elapsed)}s)")
                 session["action"] = "monitor"
+                session.pop("_hedge_imbalance_since", None)
+                for _acc in sides:
+                    in_flight_commands.pop((_sid, _acc), None)
                 # Clear any accumulated rollback state from the aborted cycle.
                 # Without this, stale rollback_needed counts are persisted to disk
                 # and fire as spurious rollback prompts after the next restart.
@@ -12513,6 +12755,7 @@ def _should_issue_command(session, account):
                 return False
 
             # Cross-account sync: let the side with more remaining lots close first
+            has_excess_lots = False
             for other_acc in sides:
                 if other_acc != account:
                     other_filled = session.get("filled_lots", {}).get(other_acc, 0)
@@ -12521,8 +12764,17 @@ def _should_issue_command(session, account):
                     other_remaining = other_filled - other_closed
                     if my_remaining < other_remaining - 0.001:
                         return False  # other side has more remaining lots, let them go first
+                    if my_remaining > other_remaining + 0.001:
+                        has_excess_lots = True
+            if has_excess_lots:
+                print(f"[CLOSE-HEDGE-COMPLETE] {account}: Bypassing diff and spread gates to restore lot close balance")
+                return "close"
         else:
-            # Ticket-by-ticket (original logic)
+            # Ticket-by-ticket (net-open aware so CLOSE mode never drifts out of balance)
+            my_net = _get_net_open(session, account)
+            if my_net <= 0:
+                return False
+
             acct_filled = session["filled"].get(account, 0)
             acct_closed = session["closed"].get(account, 0)
 
@@ -12544,6 +12796,22 @@ def _should_issue_command(session, account):
                 effective_target = acct_filled
                 if acct_closed >= effective_target:
                     return False
+
+            # Net-open balance guard: never let a side with FEWER open positions
+            # close while another side has MORE open positions.
+            for other_acc in sides:
+                if other_acc != account:
+                    if my_net < _get_net_open(session, other_acc):
+                        return False
+
+            # If this side has MORE open positions than the paired side, it is
+            # completing/rebalancing a close pair — bypass diff_to_close and max_spread
+            # (just like _is_completing_hedge in OPEN mode).
+            if _is_completing_close_hedge(session, account):
+                other_nets = {o_a: _get_net_open(session, o_a) for o_a in sides if o_a != account}
+                print(f"[CLOSE-HEDGE-COMPLETE] {account}: Bypassing diff and spread gates to restore close balance "
+                      f"(my_net={my_net} vs other_nets={other_nets})")
+                return "close"
 
             # Cross-account close sync: close one hedge pair at a time.
             exec_order = session.get("execution_order", "simultaneous")
@@ -13956,6 +14224,46 @@ def _update_closed_lots(session, account, lots_closed):
     cl[account] = round(cl.get(account, 0.0) + lots_closed, 4)
 
 
+def _is_session_at_zero(session):
+    """Return True if all sides in the session have 0 remaining open positions."""
+    sides = session.get("sides", {})
+    if not sides:
+        return False
+    if session.get("match_mode", "ticket") == "lots":
+        return all(
+            session.get("closed_lots", {}).get(acc, 0.0) >= session.get("filled_lots", {}).get(acc, 0) - 0.001
+            for acc in sides
+        )
+    return all(
+        session.get("closed", {}).get(acc, 0) >= session.get("filled", {}).get(acc, 0)
+        and _get_net_open(session, acc) == 0
+        for acc in sides
+    )
+
+
+def _reset_session_counters_on_zero(session):
+    """Reset open/close counters to 0 once all positions are closed, archiving fills for Closed Deals history."""
+    sides = session.get("sides", {})
+    if session.get("fills"):
+        session.setdefault("archived_fills", []).extend(session["fills"])
+        session["fills"] = []
+    if session.get("close_fills"):
+        session.setdefault("archived_close_fills", []).extend(session["close_fills"])
+        session["close_fills"] = []
+    for acc in sides:
+        session.setdefault("filled", {})[acc] = 0
+        session.setdefault("closed", {})[acc] = 0
+        if "filled_lots" in session:
+            session["filled_lots"][acc] = 0.0
+        if "closed_lots" in session:
+            session["closed_lots"][acc] = 0.0
+        if "spread_rejects" in session:
+            session["spread_rejects"][acc] = 0
+    session["close_count"] = None
+    session.pop("close_start_closed", None)
+    session["last_trade_ts"] = {}
+
+
 def _check_session_completion(session):
     """Check if all sides have reached their targets.
     Sessions CYCLE: open -> close -> open -> close ...
@@ -14029,16 +14337,21 @@ def _check_session_completion(session):
         print(f"[CLOSE-DONE-TRIGGER] sid={session['id'][:8]} ALL DONE filled={dict((a, session['filled'].get(a,0)) for a in session.get('sides',{}))} closed={dict((a, session['closed'].get(a,0)) for a in session.get('sides',{}))} close_count={session.get('close_count')}")
         # All close targets met — switch to monitor/active so the hedge monitor
         # continues running and can close any residual unhedged positions.
-        # Preserve fills/close_fills so the UI can still display position history.
-        # The user can manually reset via the Reset Cycle button if needed.
+        # When net open positions reach 0, reset counters to 0 (archiving fills
+        # for Closed Deals history) so the next open/close cycle starts fresh from 0.
+        at_zero = _is_session_at_zero(session)
+        if at_zero:
+            _reset_session_counters_on_zero(session)
+        else:
+            session["close_count"] = None
+            session.pop("close_start_closed", None)
         session["action"] = "monitor"
         session["status"] = "active"
-        session["close_count"] = None
-        session.pop("close_start_closed", None)
         session["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _log_event(session["id"], None, "close_complete",
-                   "All close targets met — switched to monitor/active, fills preserved")
-        print(f"[CLOSE-DONE] Session {session['id']}: all closes done, switched to monitor/active")
+                   "All close targets met (0 open) — counters reset to 0, switched to monitor/active" if at_zero
+                   else "All close targets met — switched to monitor/active, remaining positions preserved")
+        print(f"[CLOSE-DONE] Session {session['id']}: all closes done (at_zero={at_zero}), switched to monitor/active")
         _save_sessions()
     elif all_done and action == "open":
         # All open targets met — check if all positions were also externally closed
@@ -14047,12 +14360,13 @@ def _check_session_completion(session):
             for acc in session.get("sides", {})
         )
         if all_closed:
-            # All positions externally closed (e.g. margin call) — switch to MONITOR
+            # All positions externally closed (e.g. margin call) — reset counters and switch to MONITOR
+            _reset_session_counters_on_zero(session)
             session["action"] = "monitor"
             session["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             _log_event(session["id"], None, "mode_monitor",
-                       "All positions externally closed — switched to MONITOR mode")
-            print(f"[MODE] Session {session['id']}: all positions externally closed, switching to MONITOR")
+                       "All positions externally closed (0 open) — counters reset to 0, switched to MONITOR mode")
+            print(f"[MODE] Session {session['id']}: all positions externally closed, counters reset, switching to MONITOR")
             _save_sessions()
         else:
             if session.get("status") == "partial_close":
@@ -14063,6 +14377,34 @@ def _check_session_completion(session):
             _log_event(session["id"], None, "open_targets_reached",
                        f"All sides reached open target ({session.get('total_positions')} each) — auto-switched to MONITOR")
             print(f"[MODE] Session {session['id']}: all open targets reached, auto-switching to MONITOR")
+            _save_sessions()
+    elif action.startswith("close_limit"):
+        sides = session.get("sides", {})
+        if sides and any(session.get("filled", {}).get(acc, 0) > 0 for acc in sides) and _is_session_at_zero(session):
+            _reset_session_counters_on_zero(session)
+            session["action"] = "monitor"
+            session["status"] = "active"
+            session["close_limit_fills"] = []
+            session["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _log_event(session["id"], None, "close_complete",
+                       "All close-limit targets met (0 open) — counters reset to 0, switched to monitor/active")
+            print(f"[CLOSE-DONE] Session {session['id']}: all close-limit positions closed (0 open), counters reset")
+            _save_sessions()
+    elif action == "monitor":
+        sides = session.get("sides", {})
+        has_unverified_close = any(
+            cf.get("external") is True and not cf.get("verified", False)
+            for cf in session.get("close_fills", [])
+        )
+        if (not has_unverified_close
+                and sides
+                and any(session.get("filled", {}).get(acc, 0) > 0 for acc in sides)
+                and _is_session_at_zero(session)):
+            _reset_session_counters_on_zero(session)
+            session["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _log_event(session["id"], None, "close_complete",
+                       "All positions closed in monitor mode (0 open) — counters reset to 0")
+            print(f"[CLOSE-DONE] Session {session['id']}: all positions closed in monitor mode (0 open), counters reset")
             _save_sessions()
     elif action == "close":
         # Check for partial close: one side done closing, other not
@@ -15349,6 +15691,7 @@ def trade_result():
                         fl[account] = round(fl.get(account, 0.0) + fill_lot_size, 4)
                     _log_event(session_id, account, "trade_filled",
                                f"ticket={ticket} spread={spread} price={fill_price} lots={fill_lot_size} filled={session['filled'][account]}/{session['total_positions']}")
+                    _check_open_slippage_failsafe(session, session_id, account, fill_price, quote_price, ticket=ticket)
                 _check_session_completion(session)
 
             elif status == "limit_placed":
@@ -15921,13 +16264,16 @@ def api_status():
                 # CLR (mt_direct_connector) GetQuote() is a fast native call.
                 if not got_direct and direct_acct and side_pair:
                     mult = 1000 if "JPY" in side_pair.upper() else 100000
-                    # Check recent cache first (< 2.5s) to avoid redundant synchronous bridge calls
-                    cached = _direct_quote_cache.get((acc, side_pair))
-                    if cached and (time.time() - cached.get("ts", 0)) < 2.5:
-                        sc[f"curr_bid_{sn}"] = cached["bid"]
-                        sc[f"curr_ask_{sn}"] = cached["ask"]
-                        sc[f"curr_spread_{sn}"] = round((cached["ask"] - cached["bid"]) * mult, 1)
-                        got_direct = True
+                    # For active trading sessions with CLR get_quote_direct, always read live quotes
+                    # so SPD1/SPD2 match the spread gate; keep 2.5s cache for inactive/bridge rows.
+                    is_live_trading = (sc.get("status") in ("active", "partial_close") and sc.get("action") != "monitor")
+                    if not (is_live_trading and hasattr(direct_acct, 'get_quote_direct')):
+                        cached = _direct_quote_cache.get((acc, side_pair))
+                        if cached and (time.time() - cached.get("ts", 0)) < 2.5:
+                            sc[f"curr_bid_{sn}"] = cached["bid"]
+                            sc[f"curr_ask_{sn}"] = cached["ask"]
+                            sc[f"curr_spread_{sn}"] = round((cached["ask"] - cached["bid"]) * mult, 1)
+                            got_direct = True
 
                     # Priority 1: get_quote_direct — same live source the engine uses; always reflects
                     # what the spread gate will actually evaluate, never a polled/periodic cache.
@@ -16085,6 +16431,8 @@ def api_status():
         if not include_fills:
             sc.pop('fills', None)
             sc.pop('close_fills', None)
+            sc.pop('archived_fills', None)
+            sc.pop('archived_close_fills', None)
         else:
             for f in sc.get('fills', []):
                 if f.get('lots') is None or f.get('lots') <= 0:
@@ -19751,6 +20099,11 @@ def api_update_settings():
                 dashboard_settings["exec_retry_max"] = max(1, int(data["exec_retry_max"]))
             except (ValueError, TypeError):
                 pass
+        if "max_slippage_allowed" in data:
+            try:
+                dashboard_settings["max_slippage_allowed"] = max(0, float(data["max_slippage_allowed"]))
+            except (ValueError, TypeError):
+                pass
         if "fund_email_enabled" in data:
             dashboard_settings["fund_email_enabled"] = bool(data["fund_email_enabled"])
         if "fund_email_time" in data:
@@ -21125,7 +21478,7 @@ body.popout-strategy .cycle-reminder-banner,
     <div style="display:flex;flex-direction:column;gap:10px;">
       <div style="display:flex;align-items:center;gap:12px;">
         <label style="font-size:0.85rem;font-weight:600;min-width:240px;">Wait time for execution responses</label>
-        <input type="number" id="setExecTimeout" value="60" min="5" max="300" step="5" style="width:70px;text-align:center;" onchange="saveExecSetting('exec_timeout_sec', parseFloat(this.value) || 60)">
+        <input type="number" id="setExecTimeout" value="30" min="5" max="300" step="5" style="width:70px;text-align:center;" onchange="saveExecSetting('exec_timeout_sec', parseFloat(this.value) || 30)">
         <span style="font-size:0.8rem;color:var(--text2);">seconds</span>
       </div>
       <label style="display:flex;align-items:center;gap:8px;font-size:0.85rem;cursor:pointer;">
@@ -21144,6 +21497,11 @@ body.popout-strategy .cycle-reminder-banner,
         <label style="font-size:0.85rem;font-weight:600;min-width:214px;">Max retry attempts</label>
         <input type="number" id="setExecRetryMax" value="5" min="1" max="50" step="1" style="width:70px;text-align:center;" onchange="saveExecSetting('exec_retry_max', parseInt(this.value) || 5)">
         <span style="font-size:0.8rem;color:var(--text2);">times (then halt)</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <label style="font-size:0.85rem;font-weight:600;min-width:240px;">Max slippage allowed</label>
+        <input type="number" id="setMaxSlippageAllowed" value="0" min="0" max="100000" step="1" style="width:70px;text-align:center;" onchange="saveExecSetting('max_slippage_allowed', parseFloat(this.value) || 0)">
+        <span style="font-size:0.8rem;color:var(--text2);">points (0 = disabled; stops opening mode &amp; sends alert if exceeded)</span>
       </div>
     </div>
   </div>
@@ -23955,9 +24313,9 @@ function renderClosedDeals() {
   if (!tbody) return;
   const stratSessions = sessions_cache.filter(s => s.strategy_id === currentStrategyId);
   const dealRows = [];
-  // Show deals from sessions that have close_fills
+  // Show deals from sessions that have close_fills (including archived cycles)
   stratSessions.forEach(s => {
-    const closeFills = s.close_fills || [];
+    const closeFills = [...(s.archived_close_fills || []), ...(s.close_fills || [])];
     if (closeFills.length === 0) return;
     const accs = Object.keys(s.sides || {});
     if (accs.length < 2) return;
@@ -23968,7 +24326,7 @@ function renderClosedDeals() {
     const cf1 = closeFills.filter(f => f.account === accs[0]).sort((a, b) => (a.ts_epoch || 0) - (b.ts_epoch || 0));
     const cf2 = closeFills.filter(f => f.account === accs[1]).sort((a, b) => (a.ts_epoch || 0) - (b.ts_epoch || 0));
     // Also get open fills to pair for P&L calculation
-    const openFills = s.fills || [];
+    const openFills = [...(s.archived_fills || []), ...(s.fills || [])];
     const of1 = openFills.filter(f => f.account === accs[0]);
     const of2 = openFills.filter(f => f.account === accs[1]);
     
@@ -25558,13 +25916,14 @@ function renderSide(session, sideNum) {
         const filled = (session.filled && session.filled[acc]) || 0;
         const closed = (session.closed && session.closed[acc]) || 0;
         const groupLabel = info.group ? ` | ${info.group}` : '';
+        const startClosed = (session.close_start_closed && session.close_start_closed[acc]) || 0;
+        const done = Math.max(0, closed - startClosed);
         if (session.close_count != null && session.close_count !== '') {
-          const startClosed = (session.close_start_closed && session.close_start_closed[acc]) || 0;
-          const done = Math.max(0, closed - startClosed);
           const target = session.close_count;
           return `<strong title="${acc}">${getAccountLabel(acc)}</strong><br><span style="font-size:0.75rem;color:var(--text2)">${info.action.toUpperCase()}${groupLabel}</span>${extras}<br><span style="font-size:0.75rem">${done}/${target} closed</span>${ageHtml}${errLabel}${srLabel}`;
         } else {
-          return `<strong title="${acc}">${getAccountLabel(acc)}</strong><br><span style="font-size:0.75rem;color:var(--text2)">${info.action.toUpperCase()}${groupLabel}</span>${extras}<br><span style="font-size:0.75rem">${closed}/${filled} closed</span>${ageHtml}${errLabel}${srLabel}`;
+          const target = Math.max(0, filled - startClosed);
+          return `<strong title="${acc}">${getAccountLabel(acc)}</strong><br><span style="font-size:0.75rem;color:var(--text2)">${info.action.toUpperCase()}${groupLabel}</span>${extras}<br><span style="font-size:0.75rem">${done}/${target} closed</span>${ageHtml}${errLabel}${srLabel}`;
         }
       } else if (action.startsWith('cycle_')) {
         // Derive cycling account using side_number, not Object.keys() order
@@ -26883,6 +27242,7 @@ async function loadSettings() {
     document.getElementById('setExecHaltOnTimeout').checked = !!s.exec_halt_on_timeout;
     document.getElementById('setExecRetryClose').checked = !!s.exec_retry_close;
     document.getElementById('setExecRetryMax').value = s.exec_retry_max != null ? s.exec_retry_max : 5;
+    document.getElementById('setMaxSlippageAllowed').value = s.max_slippage_allowed != null ? s.max_slippage_allowed : 0;
     // ADR Settings
     renderAdrSettings(s.adr_settings || {});
   } catch(e) { console.error('Load settings error:', e); }
@@ -28330,10 +28690,12 @@ function renderAccounts(heartbeats, manualAccounts, fixAccounts, mtDirectAccount
     if (iforexAccounts) Object.entries(iforexAccounts).forEach(([id, info]) => _addAcct(id, info));
     if (manualAccounts) Object.entries(manualAccounts).forEach(([id, info]) => _addAcct(id, info));
     if (heartbeats) Object.entries(heartbeats).forEach(([id, info]) => _addAcct(id, info));
+    window._shownAccountIds = [...shownAccounts];
     const fmtBal = hasBal ? totBal.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
     const fmtEq  = hasEq  ? totEq.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
     const fmtPnl = hasPnl ? totPnl.toFixed(2) : '-';
     const pnlStyle = hasPnl ? (totPnl >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
+    const pnlReportLink = `<div style="font-size:0.65rem;font-weight:400;color:#e2e8f0;letter-spacing:-0.3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;"><a href="#" onclick="openAllAccountsPnlModal();return false;" style="color:inherit;text-decoration:underline;cursor:pointer;" title="Generate PnL Report for all accounts">PnL Report</a></div>`;
     const fmtLots = hasLots ? totLots.toFixed(2) : '-';
     const lotsStyle = hasLots ? (totLots >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
     const lotsBreakdown = hasLots ? `<div style="font-size:0.65rem;font-weight:400;color:#e2e8f0;letter-spacing:-0.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;"><a href="#" onclick="showLotsBreakdown();return false;" style="color:inherit;text-decoration:underline;cursor:pointer;">(${totPosLots.toFixed(2)}/${totNegLots.toFixed(2)})</a></div>` : ``;
@@ -28378,7 +28740,7 @@ function renderAccounts(heartbeats, manualAccounts, fixAccounts, mtDirectAccount
       <td>${fmtOptEq}</td>
       <td style="${shiftStyle}">${fmtShift}</td>
       <td></td>
-      <td style="${pnlStyle}">${fmtPnl}</td>
+      <td style="${pnlStyle}">${fmtPnl}${pnlReportLink}</td>
       <td></td><td></td>
       <td style="${lotsStyle};overflow:hidden;">${fmtLots}${lotsBreakdown}</td>
       <td></td>
@@ -28768,10 +29130,12 @@ function _renderGroupedAccounts(tbody, heartbeats, manualAccounts, fixAccounts, 
   }
 
   // TOTALS row (same as normal view)
+  window._shownAccountIds = Object.keys(allAccts);
   const fGBal = gHasBal ? gBal.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
   const fGEq = gHasEq ? gEq.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) : '-';
   const fGPnl = gHasPnl ? gPnl.toFixed(2) : '-';
   const gPnlStyle = gHasPnl ? (gPnl >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
+  const gPnlReportLink = `<div style="font-size:0.65rem;font-weight:400;color:#e2e8f0;letter-spacing:-0.3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;"><a href="#" onclick="openAllAccountsPnlModal();return false;" style="color:inherit;text-decoration:underline;cursor:pointer;" title="Generate PnL Report for all accounts">PnL Report</a></div>`;
   const fGLots = gHasLots ? gLots.toFixed(2) : '-';
   const gLotsStyle = gHasLots ? (gLots >= 0 ? 'color:var(--green)' : 'color:var(--red)') : '';
   const gLotsBreak = gHasLots ? `<div style="font-size:0.65rem;font-weight:400;color:#e2e8f0;letter-spacing:-0.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;"><a href="#" onclick="showLotsBreakdown();return false;" style="color:inherit;text-decoration:underline;cursor:pointer;">(${gPosLots.toFixed(2)}/${gNegLots.toFixed(2)})</a></div>` : '';
@@ -28804,7 +29168,7 @@ function _renderGroupedAccounts(tbody, heartbeats, manualAccounts, fixAccounts, 
     <td>${fGOptEq}</td>
     <td style="${gShiftStyle}">${fGShift}</td>
     <td></td>
-    <td style="${gPnlStyle}">${fGPnl}</td>
+    <td style="${gPnlStyle}">${fGPnl}${gPnlReportLink}</td>
     <td></td><td></td>
     <td style="${gLotsStyle};overflow:hidden;">${fGLots}${gLotsBreak}</td>
     <td></td>
@@ -30668,6 +31032,17 @@ let _pnlLastData = null;  // cached last completed PnL response for pair breakdo
 let _pnlCommentSuggestions = [];  // auto-generated comment filter strings for current hedge group
 let _pnlDays = 1;
 
+function openAllAccountsPnlModal() {
+  const accts = Array.isArray(window._shownAccountIds)
+    ? [...window._shownAccountIds].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+    : [];
+  if (!accts.length) {
+    alert('No accounts available for PnL report');
+    return;
+  }
+  openPnlModal('All Accounts', '', accts);
+}
+
 function openPnlModal(name, hedgeKey, explicitAccounts) {
   _pnlCurrentName = name;
   _pnlCurrentHedgeKey = hedgeKey || '';
@@ -32355,10 +32730,12 @@ function copyApiTesterCurl(btn) {
           📥 Export HTML Report
         </button>
       </div>
-      <table class="rpt-table" style="width:100%;">
-        <thead><tr id="pnlResultsHeader"></tr></thead>
-        <tbody id="pnlResultsBody"></tbody>
-      </table>
+      <div style="overflow-x:auto;">
+        <table class="rpt-table" style="width:100%;">
+          <thead><tr id="pnlResultsHeader"></tr></thead>
+          <tbody id="pnlResultsBody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>
@@ -32634,6 +33011,7 @@ if __name__ == '__main__':
                         _log_event(session_id, account, "trade_filled",
                                    f"[MT-DIRECT] ticket={ticket} price={fill_price} lots={fill_lot_size} "
                                    f"filled={session['filled'][account]}/{session['total_positions']}")
+                        _check_open_slippage_failsafe(session, session_id, account, fill_price, quote_price, ticket=ticket)
                     _check_session_completion(session)
 
                 elif status == "limit_placed":
